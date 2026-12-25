@@ -110,6 +110,30 @@ static size_t *find_fit(size_t bsize) {
     return NULL;
 }
 
+/*
+ * Take the free block hdr off the list and mark bsize bytes of it allocated.
+ * If the rest is at least MIN_BLOCK (32), it becomes a new free block.
+ *   remainder = block_size(hdr) - bsize     (a multiple of 16, since both are)
+ *   remainder header = hdr + bsize          (the byte right after our block)
+ * A remainder of 0 or 16 cannot hold header + next + prev + footer, so the
+ * whole block is handed out instead (internal fragmentation).
+ * Caller guarantees block_size(hdr) >= bsize and hdr is on the free list.
+ */
+static void take_block(size_t *hdr, size_t bsize) {
+    size_t total = block_size(hdr);
+    size_t remainder = total - bsize;
+    list_remove(hdr);
+    if (remainder < MIN_BLOCK) {
+        set_block(hdr, total, 1);
+        return;
+    }
+    set_block(hdr, bsize, 1);
+    /* The old footer (at hdr + total - 8) is now the remainder's footer. */
+    size_t *rest = (size_t *)((uint8_t *)hdr + bsize);
+    set_block(rest, remainder, 0);
+    list_push(rest);
+}
+
 /* ---- Invalid-pointer handling (R7, best effort) ---- */
 
 /* Without MYALLOC_DEBUG a bad free is ignored. With it: message, then abort. */
@@ -199,11 +223,10 @@ void *my_malloc(size_t size) {
         return NULL;
     }
 
-    /* Reuse a freed block first. The whole block is used (no splitting yet). */
+    /* Reuse a freed block first; take_block splits it if the rest is >= 32. */
     size_t *hdr = find_fit(bsize);
     if (hdr != NULL) {
-        list_remove(hdr);
-        set_block(hdr, block_size(hdr), 1);
+        take_block(hdr, bsize);
         return payload_of(hdr);
     }
 
