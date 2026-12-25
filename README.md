@@ -3,7 +3,7 @@
 A small thread-safe `malloc` / `free` / `realloc` / `calloc` for Linux x86-64, written in C11, with a heap consistency checker, a glibc benchmark and a CUDA
 experiment comparing pageable and pinned host memory. It exists to show how heap memory, alignment, locking and DMA transfers actually work.
 
-**Status:** 🚧 In development. `my_malloc` (with block splitting), `my_free` (with coalescing and absorption into `top`), `my_realloc` (shrink, grow in place, or move), `my_heap_check` and `my_heap_dump` work (`make test`); `my_calloc` works (overflow check, always zeroed); every public function takes one global mutex, and an 8-thread stress test passes (`make test`, `make tsan`); all tests pass under ASan with UBSan, TSan and Valgrind, which cannot see inside the region (`make asan`, `make tsan`, `make valgrind`); a CI workflow is added but has not run yet.
+**Status:** 🚧 In development. `my_malloc` (with block splitting), `my_free` (with coalescing and absorption into `top`), `my_realloc` (shrink, grow in place, or move), `my_heap_check` and `my_heap_dump` work (`make test`); `my_calloc` works (overflow check, always zeroed); every public function takes one global mutex, and an 8-thread stress test passes (`make test`, `make tsan`); all tests pass under ASan with UBSan, TSan and Valgrind, which cannot see inside the region (`make asan`, `make tsan`, `make valgrind`); a CI workflow is added but has not run yet; `make bench` compares `my_malloc` with glibc at 1, 2, 4 and 8 threads (results in `bench/results.md`).
 **Legend:** ✅ done and verified · 🚧 planned · ⚠️ known limitation
 
 ## 📋 Table of Contents
@@ -146,7 +146,7 @@ request  header @       offset   size   alloc
 - 🚧 UBSan, TSan, ASan and Valgrind in CI
 
 ### 8. **Benchmark**
-- 🚧 Same seeded workload on `my_malloc` and glibc at 1, 2, 4, 8 threads
+- ✅ Same seeded workload on `my_malloc` and glibc at 1, 2, 4, 8 threads (`make bench`, results in `bench/results.md`)
 
 ### 9. **CUDA Experiment**
 - 🚧 Pageable vs pinned host-to-device and device-to-host bandwidth
@@ -329,7 +329,7 @@ make test       # every tests/test_*.c, built with -g -O0
 make asan       # same tests with -fsanitize=address,undefined
 make tsan       # same tests with -fsanitize=thread (run with ASLR off, see Makefile)
 make valgrind   # same tests under Valgrind memcheck
-make bench      # benchmark, built with -O2 (placeholder for now)
+make bench      # my_malloc vs glibc at 1, 2, 4, 8 threads, built with -O2 (takes a few minutes)
 make cuda       # needs nvcc; prints "nvcc not found" and fails without it
 make clean
 ```
@@ -415,7 +415,22 @@ UBSan still checks our C code (misaligned access, bad shifts, signed overflow) a
 - 🚧 ASan poisoning of free blocks (would let ASan see use-after-free inside the region)
 
 ## 📈 Benchmarks and Results
-_No measurements yet._ Results appear here only from `bench/results.md` and `cuda/results.md`, with machine, tool versions and commands.
+### my_malloc vs glibc (from `bench/results.md`)
+- ✅ `make bench` builds it; `./build/bench` ran and exited 0. Machine: 11th Gen Intel Core i5-11300H, 8 CPUs from `nproc`, Linux 6.18.33.2-microsoft-standard-WSL2 (a virtual machine), gcc 13.3.0 `-O2`, glibc 2.39.
+- Same seed and operation sequence for both allocators, 500000 operations per thread, median of 5 runs after one warm-up run. Mops/s = million malloc-or-free calls per second, all threads together.
+
+| Threads | glibc Mops/s | my_malloc Mops/s | my_malloc / glibc |
+|---|---|---|---|
+| 1 | 39.19 | 27.85 | 0.71 |
+| 2 | 73.66 | 13.62 | 0.18 |
+| 4 | 92.63 | 9.68 | 0.10 |
+| 8 | 206.93 | 4.49 | 0.02 |
+
+- Measured: `my_malloc` throughput fell at every step from 1 to 8 threads. glibc throughput rose at every step.
+- Not measured: why. The global mutex is the expected cause, but no lock-wait or `perf` counters were taken.
+- glibc's run-to-run range is wide (107.75 to 299.57 Mops/s at 8 threads). One machine, one workload, one execution. Details and ranges: `bench/results.md`.
+
+_CUDA: no measurements yet._ CUDA results will come from `cuda/results.md`.
 
 ### CUDA to HIP (ROCm) equivalents
 The experiment is about a hardware mechanism (DMA from page-locked memory), not a vendor API.
@@ -462,7 +477,8 @@ thread-safe-malloc/
 ├── tests/test_threads.c    8-thread init race, random stress with byte patterns, cross-thread free
 ├── tests/test_corrupt.c    deliberate corruption caught by my_heap_check; dump format
 ├── tests/check.h           CHECK, HEAP_OK and run_isolated test helpers
-├── bench/bench.c           placeholder; 🚧 results.md
+├── bench/bench.c           seeded multi-thread workload, my_malloc vs glibc
+├── bench/results.md        measured table and curve explanation
 ├── cuda/pinned.cu          placeholder; 🚧 gpu_runtime.h, results.md
 ├── Makefile                all, test, asan, tsan, valgrind, bench, cuda, clean
 ├── ARCHITECTURE.md  EDGE_CASES.md  DESIGN.md
@@ -479,7 +495,7 @@ run in one process. The cost is a fixed region size. It does not make sanitizers
 Block sizes are multiples of 16, so the low 4 bits of the stored size are free for flags.
 
 ### 3. **Why one global mutex?**
-It is simple and cannot deadlock. The cost is that threads serialize. Real allocators use per-thread arenas, thread caches or size classes. 🚧 The benchmark will measure the effect.
+It is simple and cannot deadlock. The cost is that threads serialize. Real allocators use per-thread arenas, thread caches or size classes. In the benchmark, `my_malloc` throughput fell from 27.85 to 4.49 Mops/s going from 1 to 8 threads while glibc's rose (see Benchmarks and Results).
 
 ### 4. **Why write a heap checker when ASan and Valgrind exist?**
 ASan and Valgrind see the whole `mmap` region as one valid allocation, so an overflow from one of our blocks into the next block's header looks like a legal write to them.
@@ -525,3 +541,4 @@ does not match the node we came from, so the walk stops with `LIST_LINKS`. A len
 | 8 | `my_calloc`: overflow check by division, zero-size rule, always `memset`; `test_calloc` for E27 to E29 | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0) |
 | 9 | One global mutex, public functions lock once and call `*_unlocked` helpers, region init under the lock, locked heap checker and dump; `test_threads` for E1, E30 to E33 | `make test`, `make asan`, `make tsan`, `make valgrind` (see report) |
 | 10 | Sanitizer targets confirmed passing, blind-spot section and one-off demo (E34), `.github/workflows/ci.yml` | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0); CI not run yet |
+| 11 | `bench/bench.c`: same seeded workload on glibc and `my_malloc` at 1, 2, 4, 8 threads, median of 5 runs; `bench/results.md` | `make bench` builds it; `./build/bench` exit 0, output saved in `bench/results.md` |
