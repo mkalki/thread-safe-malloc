@@ -1,7 +1,9 @@
-CC      ?= cc
-CFLAGS  := -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -pthread -Iinclude
-OPT     ?= -O2 -g
-BUILD   := build
+CC         ?= cc
+NVCC       ?= nvcc
+CFLAGS     := -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -pthread -Iinclude
+TEST_OPT   := -g -O0
+BENCH_OPT  := -O2
+BUILD      := build
 
 # Older TSan runtimes abort with "unexpected memory mapping" on kernels with
 # high ASLR entropy (vm.mmap_rnd_bits=32). Running with ASLR off avoids it.
@@ -11,12 +13,12 @@ LIB_SRC    := src/myalloc.c
 TEST_SRCS  := $(wildcard tests/test_*.c)
 TEST_NAMES := $(basename $(notdir $(TEST_SRCS)))
 
-.PHONY: all test asan tsan valgrind bench clean
+.PHONY: all test asan tsan valgrind bench cuda clean
 
 all: $(BUILD)/myalloc.o
 
 $(BUILD)/myalloc.o: $(LIB_SRC) include/myalloc.h | $(BUILD)
-	$(CC) $(CFLAGS) $(OPT) -c $< -o $@
+	$(CC) $(CFLAGS) $(TEST_OPT) -c $< -o $@
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -29,6 +31,7 @@ define build_tests
 	done
 endef
 
+# $(1) = command prefix (empty, valgrind, setarch), $(2) = variant dir
 define run_tests
 	@set -e; for t in $(TEST_NAMES); do \
 		echo "== $$t"; $(1) $(BUILD)/$(2)/$$t; \
@@ -36,24 +39,30 @@ define run_tests
 endef
 
 test:
-	$(call build_tests,plain,$(OPT))
+	$(call build_tests,plain,$(TEST_OPT))
 	$(call run_tests,,plain)
 
 asan:
-	$(call build_tests,asan,-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer)
+	$(call build_tests,asan,$(TEST_OPT) -fsanitize=address,undefined -fno-omit-frame-pointer)
 	$(call run_tests,,asan)
 
 tsan:
-	$(call build_tests,tsan,-O1 -g -fsanitize=thread)
+	$(call build_tests,tsan,$(TEST_OPT) -fsanitize=thread)
 	$(call run_tests,$(TSAN_RUN),tsan)
 
 valgrind:
-	$(call build_tests,valgrind,-O0 -g)
+	$(call build_tests,valgrind,$(TEST_OPT))
 	$(call run_tests,valgrind --error-exitcode=1 --leak-check=full,valgrind)
 
-bench: $(BUILD)
-	$(CC) $(CFLAGS) -O2 bench/bench.c $(LIB_SRC) -o $(BUILD)/bench
+bench: | $(BUILD)
+	$(CC) $(CFLAGS) $(BENCH_OPT) bench/bench.c $(LIB_SRC) -o $(BUILD)/bench
 	./$(BUILD)/bench
+
+# Needs nvcc and an NVIDIA GPU. Never part of CI.
+cuda: | $(BUILD)
+	@command -v $(NVCC) >/dev/null 2>&1 || { echo "make cuda: $(NVCC) not found (needs the CUDA toolkit)"; exit 1; }
+	$(NVCC) -O2 -Iinclude cuda/pinned.cu -o $(BUILD)/pinned
+	./$(BUILD)/pinned
 
 clean:
 	rm -rf $(BUILD)

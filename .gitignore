@@ -3,3 +3,9 @@ build/
 *.a
 *.so
 *.out
+
+# Local agent instructions, kept out of the public repo
+AGENTS.md
+PROMPTS.md
+SKILLS.md
+README_FORMAT.md
