@@ -104,8 +104,12 @@ static int list_node_outside(void) {
 }
 
 static int list_links(void) {
-    /* Free a then c: list c -> a, so a.prev == c. Break a.prev. */
+    /* Free a then c: list c -> a, so a.prev == c. Break a.prev.
+     * A guard block after c keeps c off top; otherwise freeing c would
+     * absorb it into top and it would never reach the list. */
     if (setup()) return 1;
+    CHECK(my_malloc(48) != NULL, "guard allocation");
+    HEAP_OK();
     my_free(a);
     HEAP_OK();
     my_free(c);
@@ -128,9 +132,30 @@ static int free_count(void) {
     return 0;
 }
 
-static int list_cycle(void) {
-    /* Free a then c: list c -> a. Point a.next back at c: a cycle. */
+static int adjacent_free(void) {
+    /* Free a (first block, on the list), then mark b free by hand in header and footer.
+     * a and b are now two adjacent free blocks, which coalescing must never leave behind. */
     if (setup()) return 1;
+    my_free(a);
+    HEAP_OK();
+    size_t *h = hdr_of(b), *f = ftr_of(b);
+    size_t saved = *h;
+    *h &= ~(size_t)1;
+    *f &= ~(size_t)1;
+    int rc = my_heap_check();
+    *h = saved;
+    *f = saved;
+    CHECK(rc == MYALLOC_HEAP_ADJACENT_FREE, "expected ADJACENT_FREE, got %d", rc);
+    HEAP_OK();
+    return 0;
+}
+
+static int list_cycle(void) {
+    /* Free a then c: list c -> a. Point a.next back at c: a cycle.
+     * Guard block after c: same reason as in list_links. */
+    if (setup()) return 1;
+    CHECK(my_malloc(48) != NULL, "guard allocation");
+    HEAP_OK();
     my_free(a);
     HEAP_OK();
     my_free(c);
@@ -173,6 +198,7 @@ int main(void) {
     failed |= run_isolated("list_links", list_links);
     failed |= run_isolated("list_cycle", list_cycle);
     failed |= run_isolated("free_count", free_count);
+    failed |= run_isolated("adjacent_free", adjacent_free);
     failed |= run_isolated("dump_format", dump_format);
     if (failed) {
         return 1;

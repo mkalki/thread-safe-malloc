@@ -134,6 +134,47 @@ static void take_block(size_t *hdr, size_t bsize) {
     list_push(rest);
 }
 
+/* Header of the first block: region start + 8 (see region_init). */
+static size_t *first_header(void) {
+    return (size_t *)(region_start + WSIZE);
+}
+
+/*
+ * Merge the free block hdr (already marked free, NOT on the free list) with
+ * free neighbours and return the header of the merged block (also not on the
+ * list). Neighbours that get absorbed are removed from the list first.
+ *   next block header = hdr + block_size(hdr)       (the next block starts
+ *       right after us; if that address is top there is no next block)
+ *   previous footer   = hdr - 8                     (last word before us)
+ *   previous header   = hdr - previous size         (size is in that footer)
+ * The first block has no previous neighbour: hdr - 8 would be the pad word
+ * at the region start, so it is skipped by comparing with first_header().
+ */
+static size_t *coalesce(size_t *hdr) {
+    size_t size = block_size(hdr);
+
+    size_t *next = (size_t *)((uint8_t *)hdr + size);
+    if ((uint8_t *)next < top && !is_allocated(next)) {
+        list_remove(next);
+        size += block_size(next);
+    }
+
+    if (hdr != first_header()) {
+        size_t prev_footer = *(size_t *)((uint8_t *)hdr - WSIZE);
+        if ((prev_footer & ALLOC_BIT) == 0) {
+            size_t prev_size = prev_footer & ~FLAG_MASK;
+            size_t *prev = (size_t *)((uint8_t *)hdr - prev_size);
+            list_remove(prev);
+            hdr = prev;
+            size += prev_size;
+        }
+    }
+
+    /* Rewrite header AND footer: the footer moved to the end of the merged block. */
+    set_block(hdr, size, 0);
+    return hdr;
+}
+
 /* ---- Invalid-pointer handling (R7, best effort) ---- */
 
 /* Without MYALLOC_DEBUG a bad free is ignored. With it: message, then abort. */
@@ -255,6 +296,12 @@ void my_free(void *ptr) {
         return;
     }
     set_block(hdr, block_size(hdr), 0);
+    hdr = coalesce(hdr);
+    if ((uint8_t *)hdr + block_size(hdr) == top) {
+        /* Block ends at top: give the space back to top, no list entry. */
+        top = (uint8_t *)hdr;
+        return;
+    }
     list_push(hdr);
 }
 
@@ -276,11 +323,6 @@ void *my_calloc(size_t nmemb, size_t size) {
 }
 
 /* ---- Heap checker and dump ---- */
-
-/* Header of the first block: region start + 8 (see region_init). */
-static size_t *first_header(void) {
-    return (size_t *)(region_start + WSIZE);
-}
 
 /* Report a broken invariant with write(2) (stdio may call malloc). */
 static int heap_fail(int code, const char *what, const void *where) {
@@ -371,6 +413,7 @@ int my_heap_check(void) {
 
     /* 1. Walk every block from the first header to top. */
     size_t free_blocks = 0;
+    int prev_was_free = 0;
     size_t *hdr = first_header();
     while ((uint8_t *)hdr < top) {
         int rc = check_block(hdr);
@@ -378,8 +421,12 @@ int my_heap_check(void) {
             return rc; /* stop: the size cannot be trusted to find the next block */
         }
         if (!is_allocated(hdr)) {
+            if (prev_was_free) {
+                return heap_fail(MYALLOC_HEAP_ADJACENT_FREE, "two adjacent free blocks", hdr);
+            }
             free_blocks++;
         }
+        prev_was_free = !is_allocated(hdr);
         /* Next header = this header + this block's size. */
         hdr = (size_t *)((uint8_t *)hdr + block_size(hdr));
     }

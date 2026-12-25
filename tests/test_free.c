@@ -20,6 +20,16 @@ static int alloc_bit(const void *p) {
     return (int)(*(const size_t *)((const unsigned char *)p - 8) & 1);
 }
 
+/*
+ * Since coalescing, two neighbouring free blocks merge, and a free block
+ * that ends at top is absorbed into top. The list-order tests below need
+ * the freed blocks to stay separate, so an allocated 32-byte spacer sits
+ * after each block under test. The spacers are never freed mid-test.
+ */
+static void *spacer(void) {
+    return my_malloc(16);
+}
+
 static int test_free_null(void) {
     my_free(NULL); /* before the first my_malloc: region not mapped yet */
     HEAP_OK();
@@ -54,10 +64,15 @@ static int test_reuse_same_size(void) {
 
 static int test_lifo_and_count(void) {
     void *p[4];
+    void *sp[3];
     for (int i = 0; i < 4; i++) {
         p[i] = my_malloc(80);
         HEAP_OK();
         CHECK(p[i] != NULL, "my_malloc(80) #%d", i);
+        if (i < 3) {
+            sp[i] = spacer(); /* keeps p[i] and p[i+1] from coalescing */
+            HEAP_OK();
+        }
     }
     /* A guard block after p[3]; a later allocation from top lands above it. */
     void *guard = my_malloc(16);
@@ -86,6 +101,10 @@ static int test_lifo_and_count(void) {
         my_free(p[i]);
         HEAP_OK();
     }
+    for (int i = 0; i < 3; i++) {
+        my_free(sp[i]);
+        HEAP_OK();
+    }
     my_free(guard);
     HEAP_OK();
     my_free(fresh);
@@ -101,7 +120,11 @@ static int test_lifo_and_count(void) {
 static int test_first_fit(void) {
     void *small = my_malloc(16); /* 32-byte block */
     HEAP_OK();
+    void *sp1 = spacer();
+    HEAP_OK();
     void *big = my_malloc(80); /* 96-byte block */
+    HEAP_OK();
+    void *sp2 = spacer(); /* big must not end at top */
     HEAP_OK();
     my_free(small);
     HEAP_OK();
@@ -140,6 +163,10 @@ static int test_first_fit(void) {
     HEAP_OK();
     my_free(s);
     HEAP_OK();
+    my_free(sp1);
+    HEAP_OK();
+    my_free(sp2);
+    HEAP_OK();
     return 0;
 }
 
@@ -155,9 +182,15 @@ static int test_first_fit(void) {
 static int test_remove_positions(void) {
     void *a = my_malloc(16);
     HEAP_OK();
+    CHECK(spacer() != NULL, "spacer");
+    HEAP_OK();
     void *b = my_malloc(80);
     HEAP_OK();
+    CHECK(spacer() != NULL, "spacer");
+    HEAP_OK();
     void *c = my_malloc(16);
+    HEAP_OK();
+    CHECK(spacer() != NULL, "spacer");
     HEAP_OK();
     my_free(a);
     HEAP_OK();
@@ -175,7 +208,11 @@ static int test_remove_positions(void) {
 
     void *x = my_malloc(80);
     HEAP_OK();
+    CHECK(spacer() != NULL, "spacer");
+    HEAP_OK();
     void *y = my_malloc(16);
+    HEAP_OK();
+    CHECK(spacer() != NULL, "spacer");
     HEAP_OK();
     my_free(x);
     HEAP_OK();

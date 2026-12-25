@@ -31,5 +31,6 @@ void my_heap_dump(FILE *out);
 #define MYALLOC_HEAP_LIST_NODE      6 /* free-list node outside the heap or not a free block */
 #define MYALLOC_HEAP_LIST_LINKS     7 /* prev/next links not symmetric */
 #define MYALLOC_HEAP_FREE_COUNT     8 /* free-list length != free blocks in the heap */
+#define MYALLOC_HEAP_ADJACENT_FREE  9 /* two free blocks next to each other (missed coalesce) */
 
 #endif /* MYALLOC_H */
