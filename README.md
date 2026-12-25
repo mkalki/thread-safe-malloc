@@ -3,7 +3,7 @@
 A small thread-safe `malloc` / `free` / `realloc` / `calloc` for Linux x86-64, written in C11, with a heap consistency checker, a glibc benchmark and a CUDA
 experiment comparing pageable and pinned host memory. It exists to show how heap memory, alignment, locking and DMA transfers actually work.
 
-**Status:** 🚧 In development. `my_malloc` (with block splitting), `my_free` (with coalescing and absorption into `top`), `my_heap_check` and `my_heap_dump` work (`make test`); realloc and calloc are stubs, and there is no lock yet.
+**Status:** 🚧 In development. `my_malloc` (with block splitting), `my_free` (with coalescing and absorption into `top`), `my_realloc` (shrink, grow in place, or move), `my_heap_check` and `my_heap_dump` work (`make test`); calloc is a stub, and there is no lock yet.
 **Legend:** ✅ done and verified · 🚧 planned · ⚠️ known limitation
 
 ## 📋 Table of Contents
@@ -104,7 +104,12 @@ request  header @       offset   size   alloc
 - ✅ A free block that ends at `top` is absorbed: `top` moves down to its header and it is not put on the free list (`make test`: `test_coalesce`)
 
 ### 4. **Realloc and Calloc**
-- 🚧 `my_realloc` (shrink, grow in place, or move)
+- ✅ `my_realloc(NULL, n)` acts as `my_malloc`; `my_realloc(p, 0)` frees and returns NULL (our choice); `my_realloc(NULL, 0)` returns NULL (`make test`: `test_realloc`)
+- ✅ Shrink keeps the pointer; the tail is split off when it is at least 32 bytes and merged with a free next block (`make test`: `test_realloc`)
+- ✅ Grow into a free next block keeps the pointer and the contents; any spare tail of at least 32 bytes is split off (`make test`: `test_realloc`)
+- ✅ Otherwise the block moves: new block, copy `min(old payload, new size)` bytes, free the old block (`make test`: `test_realloc`)
+- ✅ A failed grow returns NULL with `ENOMEM` and leaves the old block valid and unchanged (`make test`: `test_realloc`)
+- ⚠️ A block that ends at `top` always moves when it grows; growing into `top` is not implemented
 - 🚧 `my_calloc` with multiplication overflow check
 
 ### 5. **Thread Safety**
@@ -231,12 +236,38 @@ heap: start 0x73b98f800000  top +8  end +268435456
 free list: empty
 ```
 
+### realloc
+```
+realloc(p, n)
+├─ p == NULL            -> my_malloc(n)          (n == 0 gives NULL)
+├─ n == 0               -> my_free(p), NULL
+├─ n > region size      -> NULL, ENOMEM, p untouched
+├─ new block <= old     -> shrink in place: split tail if >= 32, release it (merge with next)
+├─ next is free, fits   -> unlink next, take it, split tail if >= 32   (same pointer)
+└─ otherwise            -> my_malloc(n), copy min(old payload, n), my_free(p)
+                           (malloc fails: NULL, p untouched)
+```
+Real `my_heap_dump(stdout)` from `tests/test_realloc.c` (`make test`), grow into a free next block with `realloc(p, 100)`:
+```
+-- grow, remainder 64: before realloc(p, 100)
+  +8        size 96       alloc
+  +104      size 96       free   next -  prev -
+  +200      size 32       alloc
+free list: +104
+-- grow, remainder 64: after realloc(p, 100)
+  +8        size 128      alloc
+  +136      size 64       free   next -  prev -
+  +200      size 32       alloc
+free list: +136
+```
+The next block is at +8 + 96 = +104 and is free. Together 96 + 96 = 192 >= 128, so `p` takes it, then gives back 192 - 128 = 64 bytes at +8 + 128 = +136.
+
 | Flow | Status |
 |---|---|
 | malloc: lock, init, first fit, split or extend `top`, mark, unlock | ✅ first fit, split, extend `top`; 🚧 lock |
 | free: lock, validate, mark free, coalesce, push or absorb into `top`, unlock | ✅ validate, mark free, coalesce, push or absorb into `top`; 🚧 lock |
 | Four coalescing cases (none, previous, next, both) | ✅ `make test`: `test_coalesce` |
-| realloc: shrink, absorb next, or allocate-copy-free | 🚧 |
+| realloc: shrink, absorb next, or allocate-copy-free | ✅ `make test`: `test_realloc`; 🚧 lock |
 | Locking: public function locks once, calls `*_unlocked` helpers | 🚧 |
 
 ## 🚀 Getting Started
@@ -307,9 +338,10 @@ Each `tests/test_*.c` is its own program. Every test calls `my_heap_check()` aft
 | `test_debug_free` | E10, E11 | Built with `-DMYALLOC_DEBUG`: each bad free aborts (SIGABRT); a valid free and `my_free(NULL)` do not |
 | `test_split` | E14, E15 | Remainder 32 and 48 split into an allocated front and a free back of the right size; remainder 16 and 0 do not; the remainder is reused next; two 96-byte blocks from one 224-byte block do not overlap |
 | `test_coalesce` | E16, E17, E18, E19, E20 | The four neighbour cases; the first block merging forward; a last block absorbed into `top` alone and after merging backwards; three neighbours freed in all six orders give one 192-byte block that `my_malloc(176)` reuses; 3000 seeded random malloc/free operations with byte patterns, ending with `top +8` and an empty list |
+| `test_realloc` | E21, E22, E23, E24, E25, E26 | NULL and 0 rules; shrink to the same block, with remainder 128, 32 and 16; shrink next to a free block merges the tail; grow into a free next block with remainder 64, 16 and 0; move when the next block is allocated or too small, copying `min(old, new)` bytes; `SIZE_MAX`, `SIZE_MAX - 15`, region + 1 and region size fail with `ENOMEM` and leave the old block and bytes unchanged; the last block moves |
 | `test_corrupt` | E35, E13, E20 | The only test that corrupts the heap on purpose: 11 corruptions, each reported with the expected code, then repaired and checked clean; `my_heap_dump` output format |
 
-`test_free`, `test_bad_free`, `test_split`, `test_coalesce` and `test_corrupt` run each scenario in a forked child, so every scenario starts with an empty heap.
+`test_free`, `test_bad_free`, `test_split`, `test_coalesce`, `test_realloc` and `test_corrupt` run each scenario in a forked child, so every scenario starts with an empty heap.
 `test_corrupt` prints one `my_heap_check:` line per corruption to stderr; those lines are expected.
 
 🚧 Planned: an 8-thread stress test with byte patterns.
@@ -344,7 +376,7 @@ Current layout. Files marked 🚧 do not exist yet.
 ```
 thread-safe-malloc/
 ├── include/myalloc.h       all six API declarations
-├── src/myalloc.c           my_malloc (with splitting), my_free (with coalescing), free list, my_heap_check, my_heap_dump; realloc and calloc are stubs
+├── src/myalloc.c           my_malloc (with splitting), my_free (with coalescing), free list, my_realloc, my_heap_check, my_heap_dump; calloc is a stub
 ├── tests/test_smoke.c      links the API, my_malloc(0), my_free(NULL)
 ├── tests/test_align.c      alignment 1..4096, SIZE_MAX
 ├── tests/test_exhaust.c    region limit and ENOMEM
@@ -355,12 +387,13 @@ thread-safe-malloc/
 ├── tests/test_debug_free.c the same bad frees abort with -DMYALLOC_DEBUG
 ├── tests/test_split.c      split at remainder 32/48, no split at 16/0, two blocks from one
 ├── tests/test_coalesce.c   four merge cases, region start, absorb into top, six free orders, random run
+├── tests/test_realloc.c    realloc NULL/0, shrink, grow in place, move, failure, last block
 ├── tests/test_corrupt.c    deliberate corruption caught by my_heap_check; dump format
 ├── tests/check.h           CHECK, HEAP_OK and run_isolated test helpers
 ├── bench/bench.c           placeholder; 🚧 results.md
 ├── cuda/pinned.cu          placeholder; 🚧 gpu_runtime.h, results.md
 ├── Makefile                all, test, asan, tsan, valgrind, bench, cuda, clean
-├── ARCHITECTURE.md  PRD.md  EDGE_CASES.md  DESIGN.md  LEARNING_LOG.md
+├── ARCHITECTURE.md  EDGE_CASES.md  DESIGN.md
 └── 🚧 .github/workflows/ci.yml
 ```
 
@@ -392,6 +425,9 @@ does not match the node we came from, so the walk stops with `LIST_LINKS`. A len
 - ⚠️ Invalid-free detection is best effort
 - ⚠️ A split leaves at most 16 bytes of waste inside an allocated block (remainder 16 is not split)
 - ⚠️ ASan and Valgrind cannot see bugs inside the region
+- ⚠️ `my_realloc` of the last block (next to `top`) always moves when it grows, even though the space after it is free
+- ⚠️ `my_realloc(p, 0)` frees and returns NULL; standard `realloc` leaves this implementation-defined, so callers should not rely on it
+- ⚠️ `my_realloc` on an invalid or already freed pointer returns NULL with `EINVAL` (best effort, like `my_free`)
 
 ## 🚀 Future Enhancements
 | **ID** | **Scope** |
@@ -411,3 +447,4 @@ does not match the node we came from, so the walk stops with `LIST_LINKS`. A len
 | 4 | `my_heap_check` (8 invariants, numbered codes), `my_heap_dump`, checks after every operation, dedicated corruption test | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0) |
 | 5 | Split a reused free block when the remainder is at least 32 bytes (`take_block`), `test_split` for E14 and E15 | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0) |
 | 6 | Boundary-tag coalescing (`coalesce`), absorption into `top`, region-start case, checker rule 9 `ADJACENT_FREE`, `test_coalesce` for E16 to E20 | `make test`, `make asan`, `make tsan`, `make valgrind` (all passed) |
+| 7 | `my_realloc`: shrink with split, grow into a free next block, or move; failure keeps the old block; `test_realloc` for E21 to E26 | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0) |
