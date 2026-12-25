@@ -28,3 +28,13 @@ What each prompt taught, in plain terms.
 - An interior pointer is rejected only if the word before it does not look like a header. Zeroed payload makes that true in the test, but real data might not.
 - `fprintf` can call `malloc`, so the debug path writes its message with `write(2)`.
 - Tests that share one heap can pass by accident, because first fit may hand back a block an earlier scenario freed. Running each scenario in a forked child gives it a fresh heap.
+
+## Prompt 4: Heap checker and heap dump
+- The heap checker walks the heap the same way the allocator does: start at region start + 8, then `next header = header + size`, until `top`.
+- Never trust a size before checking it. If a header says 1 MiB, `header + size - 8` points outside the heap, so the checker first tests `size <= top - header`.
+- Each broken rule gets its own number, so a test can prove that the *right* rule caught the damage, not just that something failed.
+- The free-list walk catches a cycle without marking nodes: if `a.next` points back to `c`, then `c.prev` is NULL (it is the head), not `a`, so the `prev` check fails.
+- The count check (list length == free blocks in the walk) catches a block that looks free but was never put on the list.
+- A misaligned payload cannot come from a header change alone: every size is a multiple of 16, and a size with bit 3 set is already a flag error. The alignment check stays only as a guard.
+- stderr is unbuffered and stdout is buffered, so the checker's message can appear in the middle of a stdout line when both go to the same file.
+- Debug commands: `call my_heap_dump(stderr)` and `call my_heap_check()` in gdb.

@@ -22,3 +22,9 @@ One row per decision: what was chosen, what was rejected, and the trade-off.
 | 2026-12-25 | Validate a free with range, alignment, header-size and header == footer checks | Keep a table of every allocated pointer | Constant time and no extra memory; cannot catch every interior or stale pointer |
 | 2026-12-25 | `MYALLOC_DEBUG` reports with `write(2)` and calls `abort()` | `fprintf(stderr, ...)` | `write` cannot call malloc; the message is plain text only |
 | 2026-12-25 | Tests run each scenario in a forked child (`run_isolated`) | One shared heap across scenarios | Each scenario starts from an empty free list, so earlier frees cannot make a test pass by accident |
+| 2026-12-25 | `my_heap_check` returns a numbered code per invariant (`MYALLOC_HEAP_*`) | Return only 0 or -1 | Tests can prove the right rule fired; adds 9 constants to the public header |
+| 2026-12-25 | The checker reports with `write(2)` and a hand-built line | `fprintf(stderr, ...)` | No stdio (which may call malloc) inside allocator code; the message format is fixed |
+| 2026-12-25 | Bounds-check every size before using it to find the footer or the next block | Trust the header | A corrupted size cannot make the checker read outside the heap or loop forever |
+| 2026-12-25 | Detect list cycles with the `prev` symmetry check plus a length limit | Mark visited nodes, or an O(n²) membership search | O(n) and no extra memory; relies on `head.prev == NULL` |
+| 2026-12-25 | `my_heap_dump` uses stdio on the caller's `FILE *` | `write(2)` | The API takes a `FILE *`; dump is a debug tool, not called from allocation paths |
+| 2026-12-25 | All deliberate corruption lives in `test_corrupt.c`, one forked child per case | Corrupt inside the normal tests | E35: normal tests never see a damaged heap; each case is repaired and re-checked |

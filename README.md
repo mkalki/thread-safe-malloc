@@ -3,7 +3,7 @@
 A small thread-safe `malloc` / `free` / `realloc` / `calloc` for Linux x86-64, written in C11, with a heap consistency checker, a glibc benchmark and a CUDA
 experiment comparing pageable and pinned host memory. It exists to show how heap memory, alignment, locking and DMA transfers actually work.
 
-**Status:** 🚧 In development. `my_malloc` and `my_free` work with an explicit free list (`make test`); blocks are not split or merged yet, realloc, calloc and the heap checker are stubs, and there is no lock yet.
+**Status:** 🚧 In development. `my_malloc`, `my_free`, `my_heap_check` and `my_heap_dump` work (`make test`); blocks are not split or merged yet, realloc and calloc are stubs, and there is no lock yet.
 **Legend:** ✅ done and verified · 🚧 planned · ⚠️ known limitation
 
 ## 📋 Table of Contents
@@ -28,7 +28,7 @@ experiment comparing pageable and pinned host memory. It exists to show how heap
 - ✅ Return 16-byte aligned memory from a private `mmap` region (`make test`)
 - ✅ Reuse memory with an explicit free list (`make test`)
 - 🚧 Splitting and boundary-tag coalescing
-- 🚧 Check the whole heap for corruption with a heap checker
+- ✅ Check the whole heap for corruption with a heap checker (`make test`: `test_corrupt`)
 - 🚧 Make every function safe to call from many threads
 - 🚧 Verify with sanitizers and compare against glibc
 - 🚧 Measure how pageable and pinned memory change GPU transfer speed
@@ -49,7 +49,7 @@ free:      [header 8B][next 8B][prev 8B][ unused ][footer 8B]
 header/footer = block size | allocated bit      minimum block = 32 bytes
 ```
 
-Real blocks after six `my_malloc` calls, printed by `tests/test_blocks.c` (`make test`). The test reads the header words directly until `my_heap_dump` exists.
+Real blocks after six `my_malloc` calls, printed by `tests/test_blocks.c` (`make test`), which reads the header words directly:
 ```
 region start 0x79fc4ee00000
 request  header @       offset   size   alloc
@@ -105,7 +105,11 @@ request  header @       offset   size   alloc
 - 🚧 One global mutex, internal `*_unlocked` helpers, thread-safe initialization
 
 ### 6. **Debugging Tools**
-- 🚧 `my_heap_check()` and `my_heap_dump()`
+- ✅ `my_heap_check()` walks every block and the free list, returns 0 or the number of the first broken invariant, and prints one line naming it (`make test`: `test_corrupt`)
+- ✅ Each invariant is proven by a deliberate corruption that the checker reports with the right code (`make test`: `test_corrupt`)
+- ✅ `my_heap_dump(FILE *)` prints one line per block (offset, size, alloc/free, free-list links) and the free-list order (`make test`: `test_corrupt`, `dump_format`)
+- ✅ Every test calls `my_heap_check()` after every allocator operation (`make test`)
+- 🚧 "No two adjacent free blocks" and "no free block next to `top`" are added once coalescing exists
 
 ### 7. **Verification**
 - 🚧 UBSan, TSan, ASan and Valgrind in CI
@@ -146,20 +150,21 @@ my_free(ptr)
  └─ push on free-list head: next = old head, prev = NULL, old head.prev = block
 ```
 
-Real trace of `a = my_malloc(40); b = my_malloc(100); my_free(a); c = my_malloc(24);` (offsets from the region start). It was printed by a throwaway program that reads the header and link words directly, and `my_heap_dump` will replace it:
+Real `my_heap_dump(stdout)` output for `a = my_malloc(40); b = my_malloc(100); my_free(a); c = my_malloc(24);` (offsets from the region start; `my_heap_check()` returned 0 after each call):
 ```
 -- after b = my_malloc(100)
-   +8    size  64 ALLOC
-   +72   size 128 ALLOC
-   top  +200   free list: (empty)
+heap: start 0x7b09efa00000  top +200  end +268435456
+  +8        size 64       alloc
+  +72       size 128      alloc
+free list: empty
 -- after my_free(a)
-   +8    size  64 FREE   next=NULL0 prev=NULL0
-   +72   size 128 ALLOC
-   top  +200   free list: +8
+  +8        size 64       free   next -  prev -
+  +72       size 128      alloc
+free list: +8
 -- after c = my_malloc(24)
-   +8    size  64 ALLOC
-   +72   size 128 ALLOC
-   top  +200   free list: (empty)
+  +8        size 64       alloc
+  +72       size 128      alloc
+free list: empty
 ```
 `c` needs a 48-byte block; the 64-byte free block fits, so `c == a`. 🚧 No lock and no splitting or merging yet.
 
@@ -206,10 +211,25 @@ void *my_calloc(size_t nmemb, size_t size);
 int   my_heap_check(void);          /* 0 = consistent */
 void  my_heap_dump(FILE *out);      /* one line per block */
 ```
-🚧 Examples with real output are added as the functions are implemented.
+`my_heap_check()` return codes are defined in `include/myalloc.h` (`MYALLOC_HEAP_OK` is 0). In gdb: `call my_heap_dump(stderr)`.
+🚧 More examples with real output are added as the functions are implemented.
 
 ## 🧪 Testing
-Each `tests/test_*.c` is its own program. Every test calls `my_heap_check()` after every operation. ⚠️ The checker is still a stub that always passes.
+Each `tests/test_*.c` is its own program. Every test calls `my_heap_check()` after every operation.
+
+### Heap checker invariants
+| **Code** | **Invariant** | **Proven by corrupting** |
+|---|---|---|
+| 1 `BAD_FLAGS` | Header bits 1 to 3 are zero (sizes are multiples of 16) | bit 1 of a header |
+| 2 `BAD_SIZE` | Block size is at least 32 | a header set to size 16 |
+| 3 `OUT_OF_BOUNDS` | Every block ends at or before `top`; the walk ends exactly at `top` | a header set to 1 MiB |
+| 4 `MISALIGNED` | Every payload is 16-byte aligned | not reachable by a header change (a guard only) |
+| 5 `FOOTER` | Footer equals header | a header grown to 128; a footer's allocated bit |
+| 6 `LIST_NODE` | Every free-list node is a free block inside the heap | a `next` link pointing at an allocated block, and at the stack |
+| 7 `LIST_LINKS` | `prev` and `next` links are symmetric, so the list has no repeats or cycles | a `prev` link set to NULL; a `next` link pointing back (cycle) |
+| 8 `FREE_COUNT` | The list length equals the number of free blocks found by the walk | an allocated block marked free in place |
+
+🚧 Added once coalescing exists: no two adjacent free blocks, and no free block next to `top`.
 
 | **Test** | **Edge cases** | **What it checks** |
 |---|---|---|
@@ -221,11 +241,12 @@ Each `tests/test_*.c` is its own program. Every test calls `my_heap_check()` aft
 | `test_free` | E9, E12, E13 | `my_free(NULL)` before and after setup; same-size reuse; LIFO order; each freed block comes back exactly once, then `top` is used; first fit over best fit; removal from head, middle, tail and only node |
 | `test_bad_free` | E10, E11 | Double free, stack and glibc pointers, misaligned, interior, region start and above-`top` pointers are ignored and never reach the free list |
 | `test_debug_free` | E10, E11 | Built with `-DMYALLOC_DEBUG`: each bad free aborts (SIGABRT); a valid free and `my_free(NULL)` do not |
+| `test_corrupt` | E35, E13 | The only test that corrupts the heap on purpose: 10 corruptions, each reported with the expected code, then repaired and checked clean; `my_heap_dump` output format |
 
-`test_free` and `test_bad_free` run each scenario in a forked child, so every scenario starts with an empty heap.
-⚠️ Until the heap checker exists, E13 (free-list count equals free blocks) is checked indirectly: freed blocks come back exactly once, in LIFO order.
+`test_free`, `test_bad_free` and `test_corrupt` run each scenario in a forked child, so every scenario starts with an empty heap.
+`test_corrupt` prints one `my_heap_check:` line per corruption to stderr; those lines are expected.
 
-🚧 Planned: an 8-thread stress test with byte patterns and a dedicated corruption test.
+🚧 Planned: an 8-thread stress test with byte patterns.
 
 ### What the sanitizers can and cannot see
 ASan and Valgrind track the system `malloc`. This allocator hands out pieces of one `mmap` region, so they treat the whole region as valid and will NOT report
@@ -257,7 +278,7 @@ Current layout. Files marked 🚧 do not exist yet.
 ```
 thread-safe-malloc/
 ├── include/myalloc.h       all six API declarations
-├── src/myalloc.c           my_malloc, my_free and the free list; realloc, calloc, heap check/dump are stubs
+├── src/myalloc.c           my_malloc, my_free, free list, my_heap_check, my_heap_dump; realloc and calloc are stubs
 ├── tests/test_smoke.c      links the API, my_malloc(0), my_free(NULL)
 ├── tests/test_align.c      alignment 1..4096, SIZE_MAX
 ├── tests/test_exhaust.c    region limit and ENOMEM
@@ -266,6 +287,7 @@ thread-safe-malloc/
 ├── tests/test_free.c       free list, LIFO reuse, first fit
 ├── tests/test_bad_free.c   double, foreign, misaligned and interior frees are ignored
 ├── tests/test_debug_free.c the same bad frees abort with -DMYALLOC_DEBUG
+├── tests/test_corrupt.c    deliberate corruption caught by my_heap_check; dump format
 ├── tests/check.h           CHECK, HEAP_OK and run_isolated test helpers
 ├── bench/bench.c           placeholder; 🚧 results.md
 ├── cuda/pinned.cu          placeholder; 🚧 gpu_runtime.h, results.md
@@ -285,6 +307,15 @@ Block sizes are multiples of 16, so the low 4 bits of the stored size are free f
 
 ### 3. **Why one global mutex?**
 It is simple and cannot deadlock. The cost is that threads serialize. Real allocators use per-thread arenas, thread caches or size classes. 🚧 The benchmark will measure the effect.
+
+### 4. **Why write a heap checker when ASan and Valgrind exist?**
+ASan and Valgrind see the whole `mmap` region as one valid allocation, so an overflow from one of our blocks into the next block's header looks like a legal write to them.
+`my_heap_check()` knows the block layout: it walks every header and footer and the free list, and names the first rule that broke (`test_corrupt` proves each rule).
+It never trusts a size before checking the block stays below `top`, so a corrupted header cannot make it read outside the heap or loop forever.
+
+### 5. **How does the checker catch a cycle in the free list without extra memory?**
+Every node's `prev` must equal the node visited just before it, and the head's `prev` must be NULL. If a `next` link points back to an earlier node, that node's `prev`
+does not match the node we came from, so the walk stops with `LIST_LINKS`. A length limit (the number of free blocks found by the heap walk) is a second safety net.
 
 More questions with answers: [INTERVIEW_QA.md](INTERVIEW_QA.md).
 
@@ -311,3 +342,4 @@ More questions with answers: [INTERVIEW_QA.md](INTERVIEW_QA.md).
 | 1 | Header with six declarations, stubs, Makefile targets, smoke test, DESIGN.md, LEARNING_LOG.md | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0) |
 | 2 | mmap region, alignment helpers, header/footer, bump `my_malloc`, size 0, overflow, exhaustion and mmap-failure handling | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0) |
 | 3 | `my_free`, doubly linked LIFO free list, first-fit reuse, best-effort invalid-free handling with `MYALLOC_DEBUG` abort | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0) |
+| 4 | `my_heap_check` (8 invariants, numbered codes), `my_heap_dump`, checks after every operation, dedicated corruption test | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0) |
