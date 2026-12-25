@@ -3,7 +3,7 @@
 A small thread-safe `malloc` / `free` / `realloc` / `calloc` for Linux x86-64, written in C11, with a heap consistency checker, a glibc benchmark and a CUDA
 experiment comparing pageable and pinned host memory. It exists to show how heap memory, alignment, locking and DMA transfers actually work.
 
-**Status:** 🚧 In development. `my_malloc` (with block splitting), `my_free` (with coalescing and absorption into `top`), `my_realloc` (shrink, grow in place, or move), `my_heap_check` and `my_heap_dump` work (`make test`); `my_calloc` works (overflow check, always zeroed); every public function takes one global mutex, and an 8-thread stress test passes (`make test`, `make tsan`).
+**Status:** 🚧 In development. `my_malloc` (with block splitting), `my_free` (with coalescing and absorption into `top`), `my_realloc` (shrink, grow in place, or move), `my_heap_check` and `my_heap_dump` work (`make test`); `my_calloc` works (overflow check, always zeroed); every public function takes one global mutex, and an 8-thread stress test passes (`make test`, `make tsan`); all tests pass under ASan with UBSan, TSan and Valgrind, which cannot see inside the region (`make asan`, `make tsan`, `make valgrind`); a CI workflow is added but has not run yet.
 **Legend:** ✅ done and verified · 🚧 planned · ⚠️ known limitation
 
 ## 📋 Table of Contents
@@ -396,8 +396,23 @@ one thread allocates 200 patterned blocks, a second thread checks and frees them
 not the heap layout: the heap checker and the byte patterns are what check the blocks.
 
 ### What the sanitizers can and cannot see
-ASan and Valgrind track the system `malloc`. This allocator hands out pieces of one `mmap` region, so they treat the whole region as valid and will NOT report
-overflows or use-after-free inside it. The heap checker and ThreadSanitizer are the real correctness tools. 🚧 A demonstration of this blind spot is planned.
+ASan and Valgrind track the system `malloc`. This allocator hands out pieces of one `mmap` region, so they treat all 256 MiB as one valid area. They do NOT report
+an overflow from one of our blocks into the next, a use-after-free of a `my_free`d block, or a read of free-list links: every such access lands on "valid" memory.
+UBSan still checks our C code (misaligned access, bad shifts, signed overflow) and TSan still checks the locking. The heap checker is what checks the block layout.
+
+| **Tool** | **Target** | **Sees inside the region?** |
+|---|---|---|
+| ASan + UBSan | `make asan` | ASan: no. UBSan: yes, for undefined behaviour in the C code |
+| TSan | `make tsan` | Yes, for data races (it instruments every access) |
+| Valgrind memcheck | `make valgrind` | No |
+| `my_heap_check()` | every test | Yes: headers, footers, free list (`test_corrupt`) |
+
+- ✅ All 14 tests pass under each tool, no reports (`make test`, `make asan`, `make tsan`, `make valgrind`, each exit 0)
+- ✅ Blind spot shown once with a throwaway program, then deleted: `a = my_malloc(24); b = my_malloc(24); memset(a, 'X', 48);` overwrites `a`'s footer and `b`'s header.
+  ASan printed nothing, Valgrind printed `ERROR SUMMARY: 0 errors from 0 contexts`, and `my_heap_check()` returned 5 (`footer differs from header at +8`).
+  The same overflow on a glibc `malloc(24)` block: ASan reported `heap-buffer-overflow`, Valgrind reported `Invalid write of size 8`.
+- ⚠️ A green `make asan` or `make valgrind` says nothing about corruption inside the region
+- 🚧 ASan poisoning of free blocks (would let ASan see use-after-free inside the region)
 
 ## 📈 Benchmarks and Results
 _No measurements yet._ Results appear here only from `bench/results.md` and `cuda/results.md`, with machine, tool versions and commands.
@@ -418,7 +433,13 @@ The experiment is about a hardware mechanism (DMA from page-locked memory), not 
 HIP path status: _not tested_.
 
 ## 🔄 CI
-🚧 Planned: GitHub Actions on `ubuntu-24.04` runs `make test`, `make asan`, `make tsan`, `make valgrind`. No benchmarks and no CUDA in CI.
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every push and pull request, one job on `ubuntu-24.04`:
+```
+checkout ─► apt-get install build-essential valgrind ─► make test ─► make asan ─► make tsan ─► make valgrind
+```
+The first failing step fails the job. No benchmarks and no CUDA in CI (no GPU).
+- 🚧 Workflow added; the same four targets pass locally (Ubuntu 24.04, WSL2), but no GitHub Actions run has happened yet
+- ⚠️ A green run does not prove the heap internals are correct: ASan and Valgrind cannot see inside the region; the heap checker in every test is the check
 
 ## 📁 Project Structure
 Current layout. Files marked 🚧 do not exist yet.
@@ -445,7 +466,7 @@ thread-safe-malloc/
 ├── cuda/pinned.cu          placeholder; 🚧 gpu_runtime.h, results.md
 ├── Makefile                all, test, asan, tsan, valgrind, bench, cuda, clean
 ├── ARCHITECTURE.md  EDGE_CASES.md  DESIGN.md
-└── 🚧 .github/workflows/ci.yml
+└── .github/workflows/ci.yml  CI: test, asan, tsan, valgrind on ubuntu-24.04
 ```
 
 ## 🎯 Interview Talking Points
@@ -503,3 +524,4 @@ does not match the node we came from, so the walk stops with `LIST_LINKS`. A len
 | 7 | `my_realloc`: shrink with split, grow into a free next block, or move; failure keeps the old block; `test_realloc` for E21 to E26 | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0) |
 | 8 | `my_calloc`: overflow check by division, zero-size rule, always `memset`; `test_calloc` for E27 to E29 | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0) |
 | 9 | One global mutex, public functions lock once and call `*_unlocked` helpers, region init under the lock, locked heap checker and dump; `test_threads` for E1, E30 to E33 | `make test`, `make asan`, `make tsan`, `make valgrind` (see report) |
+| 10 | Sanitizer targets confirmed passing, blind-spot section and one-off demo (E34), `.github/workflows/ci.yml` | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0); CI not run yet |
