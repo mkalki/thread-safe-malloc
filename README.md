@@ -3,7 +3,7 @@
 A small thread-safe `malloc` / `free` / `realloc` / `calloc` for Linux x86-64, written in C11, with a heap consistency checker, a glibc benchmark and a CUDA
 experiment comparing pageable and pinned host memory. It exists to show how heap memory, alignment, locking and DMA transfers actually work.
 
-**Status:** 🚧 In development. `my_malloc` (with block splitting), `my_free` (with coalescing and absorption into `top`), `my_realloc` (shrink, grow in place, or move), `my_heap_check` and `my_heap_dump` work (`make test`); `my_calloc` works (overflow check, always zeroed); every public function takes one global mutex, and an 8-thread stress test passes (`make test`, `make tsan`); all tests pass under ASan with UBSan, TSan and Valgrind, which cannot see inside the region (`make asan`, `make tsan`, `make valgrind`); a CI workflow is added but has not run yet; `make bench` compares `my_malloc` with glibc at 1, 2, 4 and 8 threads (results in `bench/results.md`).
+**Status:** 🚧 In development. `my_malloc` (with block splitting), `my_free` (with coalescing and absorption into `top`), `my_realloc` (shrink, grow in place, or move), `my_heap_check` and `my_heap_dump` work (`make test`); `my_calloc` works (overflow check, always zeroed); every public function takes one global mutex, and an 8-thread stress test passes (`make test`, `make tsan`); all tests pass under ASan with UBSan, TSan and Valgrind, which cannot see inside the region (`make asan`, `make tsan`, `make valgrind`); a CI workflow is added but has not run yet; `make bench` compares `my_malloc` with glibc at 1, 2, 4 and 8 threads (results in `bench/results.md`); the CUDA program is written but has not been run on a GPU.
 **Legend:** ✅ done and verified · 🚧 planned · ⚠️ known limitation
 
 ## 📋 Table of Contents
@@ -149,7 +149,7 @@ request  header @       offset   size   alloc
 - ✅ Same seeded workload on `my_malloc` and glibc at 1, 2, 4, 8 threads (`make bench`, results in `bench/results.md`)
 
 ### 9. **CUDA Experiment**
-- 🚧 Pageable vs pinned host-to-device and device-to-host bandwidth
+- 🚧 Pageable vs pinned host-to-device and device-to-host bandwidth. `cuda/pinned.cu` and `cuda/gpu_runtime.h` are written (CUDA by default, HIP with `-DUSE_HIP`, not tested). They have not been built with `nvcc` or run on a GPU yet; they were only syntax-checked with `g++` against a fake header.
 
 ## 🔧 System Design
 Flow diagrams are added as each feature is built and verified.
@@ -430,7 +430,7 @@ UBSan still checks our C code (misaligned access, bad shifts, signed overflow) a
 - Not measured: why. The global mutex is the expected cause, but no lock-wait or `perf` counters were taken.
 - glibc's run-to-run range is wide (107.75 to 299.57 Mops/s at 8 threads). One machine, one workload, one execution. Details and ranges: `bench/results.md`.
 
-_CUDA: no measurements yet._ CUDA results will come from `cuda/results.md`.
+_CUDA: no measurements yet._ `cuda/results.md` is waiting for a run on an NVIDIA GPU.
 
 ### CUDA to HIP (ROCm) equivalents
 The experiment is about a hardware mechanism (DMA from page-locked memory), not a vendor API.
@@ -479,7 +479,9 @@ thread-safe-malloc/
 ├── tests/check.h           CHECK, HEAP_OK and run_isolated test helpers
 ├── bench/bench.c           seeded multi-thread workload, my_malloc vs glibc
 ├── bench/results.md        measured table and curve explanation
-├── cuda/pinned.cu          placeholder; 🚧 gpu_runtime.h, results.md
+├── cuda/pinned.cu          malloc / my_malloc / pinned copy timing (not yet run on a GPU)
+├── cuda/gpu_runtime.h      CUDA or HIP (-DUSE_HIP) mapping and the GPU_OK error macro
+├── cuda/results.md         no measurements yet
 ├── Makefile                all, test, asan, tsan, valgrind, bench, cuda, clean
 ├── ARCHITECTURE.md  EDGE_CASES.md  DESIGN.md
 └── .github/workflows/ci.yml  CI: test, asan, tsan, valgrind on ubuntu-24.04
@@ -542,3 +544,4 @@ does not match the node we came from, so the walk stops with `LIST_LINKS`. A len
 | 9 | One global mutex, public functions lock once and call `*_unlocked` helpers, region init under the lock, locked heap checker and dump; `test_threads` for E1, E30 to E33 | `make test`, `make asan`, `make tsan`, `make valgrind` (see report) |
 | 10 | Sanitizer targets confirmed passing, blind-spot section and one-off demo (E34), `.github/workflows/ci.yml` | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0); CI not run yet |
 | 11 | `bench/bench.c`: same seeded workload on glibc and `my_malloc` at 1, 2, 4, 8 threads, median of 5 runs; `bench/results.md` | `make bench` builds it; `./build/bench` exit 0, output saved in `bench/results.md` |
+| 12 | `cuda/pinned.cu`, `cuda/gpu_runtime.h` (CUDA, HIP not tested), `make cuda` target; no GPU run yet | syntax check with `g++ -fsyntax-only` against a fake header only; not built with `nvcc` |
