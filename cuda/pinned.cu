@@ -44,7 +44,7 @@ static void free_host(Kind kind, void *p) {
 }
 
 /* One copy timed with events. Returns elapsed milliseconds, or -1.0 on error. */
-static double timed_copy(void *dst, const void *src, size_t bytes, int dir,
+static double timed_copy(void *dst, const void *src, size_t bytes, gpu_MemcpyKind_t dir,
                          gpu_Event_t start, gpu_Event_t stop) {
     float ms = 0.0f;
     if (!GPU_OK(gpu_EventRecord(start, 0))) return -1.0;
@@ -61,7 +61,7 @@ static int cmp_double(const void *a, const void *b) {
 }
 
 /* Median GB/s over N_RUNS timed copies after one warm-up copy; -1.0 on error. */
-static double median_gbps(void *dst, const void *src, size_t bytes, int dir,
+static double median_gbps(void *dst, const void *src, size_t bytes, gpu_MemcpyKind_t dir,
                           gpu_Event_t start, gpu_Event_t stop) {
     double ms[N_RUNS];
     if (timed_copy(dst, src, bytes, dir, start, stop) < 0) return -1.0; /* warm-up, discarded */

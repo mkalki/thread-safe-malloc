@@ -20,6 +20,7 @@
 typedef hipError_t       gpu_Error_t;
 typedef hipEvent_t       gpu_Event_t;
 typedef hipDeviceProp_t  gpu_DeviceProp_t;
+typedef hipMemcpyKind    gpu_MemcpyKind_t;
 #define GPU_SUCCESS             hipSuccess
 #define GPU_MEMCPY_H2D          hipMemcpyHostToDevice
 #define GPU_MEMCPY_D2H          hipMemcpyDeviceToHost
@@ -48,6 +49,7 @@ static inline gpu_Error_t gpu_MallocHost(void **p, size_t n) {
 typedef cudaError_t        gpu_Error_t;
 typedef cudaEvent_t        gpu_Event_t;
 typedef cudaDeviceProp     gpu_DeviceProp_t;
+typedef cudaMemcpyKind     gpu_MemcpyKind_t; /* an enum in C++, so it cannot be passed as int */
 #define GPU_SUCCESS             cudaSuccess
 #define GPU_MEMCPY_H2D          cudaMemcpyHostToDevice
 #define GPU_MEMCPY_D2H          cudaMemcpyDeviceToHost
