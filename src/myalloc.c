@@ -241,7 +241,27 @@ static void region_init(void) {
     top = region_start + WSIZE;
 }
 
-void *my_malloc(size_t size) {
+/* Round a request up to a block size. Caller guarantees size <= region size. */
+static size_t request_to_block(size_t size) {
+    size_t bsize = align_up(size + OVERHEAD);
+    return bsize < MIN_BLOCK ? MIN_BLOCK : bsize;
+}
+
+/*
+ * Give back a block that is already marked free and is NOT on the list:
+ * merge with free neighbours, then either lower top (block ends at top) or
+ * push on the free list. Shared by free and by realloc's shrink.
+ */
+static void release_block(size_t *hdr) {
+    hdr = coalesce(hdr);
+    if ((uint8_t *)hdr + block_size(hdr) == top) {
+        top = (uint8_t *)hdr; /* absorbed into top, no list entry */
+        return;
+    }
+    list_push(hdr);
+}
+
+static void *malloc_unlocked(size_t size) {
     if (size == 0) {
         return NULL;
     }
@@ -253,10 +273,7 @@ void *my_malloc(size_t size) {
         errno = ENOMEM;
         return NULL;
     }
-    size_t bsize = align_up(size + OVERHEAD);
-    if (bsize < MIN_BLOCK) {
-        bsize = MIN_BLOCK;
-    }
+    size_t bsize = request_to_block(size);
 
     pthread_once(&init_once, region_init);
     if (region_start == NULL) {
@@ -282,7 +299,11 @@ void *my_malloc(size_t size) {
     return payload_of(hdr);
 }
 
-void my_free(void *ptr) {
+void *my_malloc(size_t size) {
+    return malloc_unlocked(size);
+}
+
+static void free_unlocked(void *ptr) {
     if (ptr == NULL) {
         return;
     }
@@ -296,22 +317,89 @@ void my_free(void *ptr) {
         return;
     }
     set_block(hdr, block_size(hdr), 0);
-    hdr = coalesce(hdr);
-    if ((uint8_t *)hdr + block_size(hdr) == top) {
-        /* Block ends at top: give the space back to top, no list entry. */
-        top = (uint8_t *)hdr;
-        return;
-    }
-    list_push(hdr);
+    release_block(hdr);
 }
 
-/* Stub: realloc is not implemented yet. */
-void *my_realloc(void *ptr, size_t size) {
-    (void)ptr;
-    if (size != 0) {
-        errno = ENOMEM;
+void my_free(void *ptr) {
+    free_unlocked(ptr);
+}
+
+/*
+ * Make the allocated block hdr exactly bsize bytes if the rest is at least
+ * MIN_BLOCK; otherwise keep it whole (a 0 or 16 byte tail cannot be a block).
+ *   rest = hdr + bsize, remainder = total - bsize
+ * The tail is released, not just pushed: the block after it may be free, and
+ * two free blocks side by side are forbidden. Used by shrink and by grow.
+ * Caller guarantees block_size(hdr) >= bsize and hdr is allocated.
+ */
+static void trim_block(size_t *hdr, size_t bsize) {
+    size_t total = block_size(hdr);
+    size_t remainder = total - bsize;
+    if (remainder < MIN_BLOCK) {
+        return;
     }
-    return NULL;
+    set_block(hdr, bsize, 1);
+    size_t *rest = (size_t *)((uint8_t *)hdr + bsize);
+    set_block(rest, remainder, 0);
+    release_block(rest);
+}
+
+/* Move path: new block, copy min(old, new) payload bytes, free the old one. */
+static void *realloc_move(size_t *hdr, size_t size) {
+    void *fresh = malloc_unlocked(size);
+    if (fresh == NULL) {
+        return NULL; /* errno set by malloc; the old block is untouched */
+    }
+    size_t old_payload = block_size(hdr) - OVERHEAD;
+    memcpy(fresh, payload_of(hdr), old_payload < size ? old_payload : size);
+    free_unlocked(payload_of(hdr));
+    return fresh;
+}
+
+static void *realloc_unlocked(void *ptr, size_t size) {
+    if (ptr == NULL) {
+        return malloc_unlocked(size); /* also covers realloc(NULL, 0) -> NULL */
+    }
+    if (size == 0) {
+        free_unlocked(ptr);
+        return NULL;
+    }
+    if (size > MYALLOC_REGION_SIZE) { /* keeps the size arithmetic below safe */
+        errno = ENOMEM;
+        return NULL;
+    }
+    size_t *hdr = checked_header(ptr);
+    if (hdr == NULL || !is_allocated(hdr)) {
+        if (hdr != NULL) {
+            bad_free("realloc of a freed block");
+        }
+        errno = EINVAL;
+        return NULL;
+    }
+    size_t bsize = request_to_block(size);
+    size_t total = block_size(hdr);
+    if (bsize <= total) { /* shrink or same size: never moves */
+        trim_block(hdr, bsize);
+        return ptr;
+    }
+    /*
+     * Grow in place: the next block starts at hdr + total. If it is below
+     * top, free, and big enough together with us, take it over.
+     */
+    size_t *next = (size_t *)((uint8_t *)hdr + total);
+    if ((uint8_t *)next < top && !is_allocated(next) &&
+        total + block_size(next) >= bsize) {
+        list_remove(next);
+        set_block(hdr, total + block_size(next), 1); /* header and new footer */
+        trim_block(hdr, bsize); /* give back what we do not need */
+        return ptr;
+    }
+    /* Next block is allocated, too small, or is top (not implemented). */
+    return realloc_move(hdr, size);
+}
+
+void *my_realloc(void *ptr, size_t size) {
+    return realloc_unlocked(ptr, size);
 }
 
 /* Stub: calloc is not implemented yet. */
