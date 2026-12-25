@@ -3,7 +3,7 @@
 A small thread-safe `malloc` / `free` / `realloc` / `calloc` for Linux x86-64, written in C11, with a heap consistency checker, a glibc benchmark and a CUDA
 experiment comparing pageable and pinned host memory. It exists to show how heap memory, alignment, locking and DMA transfers actually work.
 
-**Status:** 🚧 In development. `my_malloc` (with block splitting), `my_free`, `my_heap_check` and `my_heap_dump` work (`make test`); free blocks are not merged yet, realloc and calloc are stubs, and there is no lock yet.
+**Status:** 🚧 In development. `my_malloc` (with block splitting), `my_free` (with coalescing and absorption into `top`), `my_heap_check` and `my_heap_dump` work (`make test`); realloc and calloc are stubs, and there is no lock yet.
 **Legend:** ✅ done and verified · 🚧 planned · ⚠️ known limitation
 
 ## 📋 Table of Contents
@@ -27,7 +27,7 @@ experiment comparing pageable and pinned host memory. It exists to show how heap
 ### Core Goals
 - ✅ Return 16-byte aligned memory from a private `mmap` region (`make test`)
 - ✅ Reuse memory with an explicit free list (`make test`)
-- 🚧 Splitting and boundary-tag coalescing
+- ✅ Splitting and boundary-tag coalescing (`make test`: `test_split`, `test_coalesce`)
 - ✅ Check the whole heap for corruption with a heap checker (`make test`: `test_corrupt`)
 - 🚧 Make every function safe to call from many threads
 - 🚧 Verify with sanitizers and compare against glibc
@@ -98,7 +98,10 @@ request  header @       offset   size   alloc
 - ✅ Remainder 32 and 48 split; remainder 16 and 0 hand out the whole block (`make test`: `test_split`)
 - ✅ Two small allocations come from one freed large block, without overlapping (`make test`: `test_split`)
 - ⚠️ A remainder of 16 bytes stays inside the allocated block as waste (internal fragmentation)
-- 🚧 Merge with previous and next free blocks using boundary tags, absorb into `top`
+- ✅ `my_free` merges with a free next block (`header + size`) and a free previous block (its footer at `header - 8`) (`make test`: `test_coalesce`)
+- ✅ All four neighbour cases (none, previous, next, both) and all six orders of freeing three neighbours end in one block that a large request reuses (`make test`: `test_coalesce`)
+- ✅ The first block skips the previous-neighbour check, so the pad word at the region start is never read as a footer (`make test`: `test_coalesce`)
+- ✅ A free block that ends at `top` is absorbed: `top` moves down to its header and it is not put on the free list (`make test`: `test_coalesce`)
 
 ### 4. **Realloc and Calloc**
 - 🚧 `my_realloc` (shrink, grow in place, or move)
@@ -112,7 +115,8 @@ request  header @       offset   size   alloc
 - ✅ Each invariant is proven by a deliberate corruption that the checker reports with the right code (`make test`: `test_corrupt`)
 - ✅ `my_heap_dump(FILE *)` prints one line per block (offset, size, alloc/free, free-list links) and the free-list order (`make test`: `test_corrupt`, `dump_format`)
 - ✅ Every test calls `my_heap_check()` after every allocator operation (`make test`)
-- 🚧 "No two adjacent free blocks" and "no free block next to `top`" are added once coalescing exists
+- ✅ "No two adjacent free blocks" is checked on every heap walk (`make test`: `test_coalesce`, `test_corrupt`)
+- 🚧 "No free block next to `top`" is not a checker rule yet (the allocator prevents it; the checker does not verify it)
 
 ### 7. **Verification**
 - 🚧 UBSan, TSan, ASan and Valgrind in CI
@@ -153,6 +157,8 @@ my_free(ptr)
  ├─ header at ptr - 8 invalid (size < 32, past top, footer != header) ? ─► ignore (abort ...)
  ├─ allocated bit already clear (double free) ? ───────── yes ─► ignore (abort ...)
  ├─ header/footer = size | 0
+ ├─ coalesce: next free? unlink it, grow; previous free (not first block)? unlink it, start there, grow
+ ├─ merged block ends at top ? ────────────────────────── yes ─► top = header, not on the list
  └─ push on free-list head: next = old head, prev = NULL, old head.prev = block
 ```
 
@@ -172,7 +178,7 @@ free list: +8
   +72       size 128      alloc
 free list: empty
 ```
-`c` needs a 48-byte block; the 64-byte free block fits, so `c == a`. The remainder is 64 - 48 = 16, below 32, so the block is not split. 🚧 No lock and no merging yet.
+`c` needs a 48-byte block; the 64-byte free block fits, so `c == a`. The remainder is 64 - 48 = 16, below 32, so the block is not split. `my_free(a)` merges nothing: `a` is the first block and `b` is allocated. 🚧 No lock yet.
 
 ### split
 Real `my_heap_dump(stdout)` output from `tests/test_split.c` (`make test`), E15 case: one free 224-byte block serves two `my_malloc(80)` calls (96-byte blocks each).
@@ -192,11 +198,44 @@ free list: +200
 ```
 First call: 224 - 96 = 128 >= 32, split, remainder at +8 + 96 = +104. Second call: 128 - 96 = 32 >= 32, split again, remainder at +200. A 96-byte block reused by `my_malloc(64)` (80-byte block, remainder 16) is not split.
 
+### coalesce
+Four cases when block `C` is freed (`P` = previous neighbour, `N` = next neighbour):
+```
+neither free:  [P alloc][C][N alloc]  -> [P alloc][C free      ][N alloc]   push C
+previous free: [P free ][C][N alloc]  -> [P+C free           ][N alloc]     unlink P, push P
+next free:     [P alloc][C][N free ]  -> [P alloc][C+N free          ]      unlink N, push C
+both free:     [P free ][C][N free ]  -> [P+C+N free                  ]     unlink P and N, push P
+```
+Real `my_heap_dump(stdout)` from `tests/test_coalesce.c` (`make test`), "both" case; five `my_malloc(48)` blocks of 64 bytes:
+```
+-- E16 both: after free(b), free(d), before free(c)
+heap: start 0x73b98f800000  top +328  end +268435456
+  +8        size 64       alloc
+  +72       size 64       free   next -  prev +200
+  +136      size 64       alloc
+  +200      size 64       free   next +72  prev -
+  +264      size 64       alloc
+free list: +200 +72
+-- E16 both: after free(c)
+  +8        size 64       alloc
+  +72       size 192      free   next -  prev -
+  +264      size 64       alloc
+free list: +72
+```
+Freeing `c` (+136): next is +136 + 64 = +200, free, unlink it. Previous footer at +136 - 8 = +128 says 64 free, so the previous header is +136 - 64 = +72, unlink it. One 192-byte block at +72.
+
+Absorption into `top` (same test file): freeing the last block moves `top` down instead of listing the block.
+```
+-- E18: after free(a), free(x), free(y): all merged into top
+heap: start 0x73b98f800000  top +8  end +268435456
+free list: empty
+```
+
 | Flow | Status |
 |---|---|
 | malloc: lock, init, first fit, split or extend `top`, mark, unlock | ✅ first fit, split, extend `top`; 🚧 lock |
-| free: lock, validate, mark free, coalesce, push or absorb into `top`, unlock | ✅ validate, mark free, push; 🚧 coalesce, absorb into `top`, lock |
-| Four coalescing cases (none, previous, next, both) | 🚧 |
+| free: lock, validate, mark free, coalesce, push or absorb into `top`, unlock | ✅ validate, mark free, coalesce, push or absorb into `top`; 🚧 lock |
+| Four coalescing cases (none, previous, next, both) | ✅ `make test`: `test_coalesce` |
 | realloc: shrink, absorb next, or allocate-copy-free | 🚧 |
 | Locking: public function locks once, calls `*_unlocked` helpers | 🚧 |
 
@@ -252,8 +291,9 @@ Each `tests/test_*.c` is its own program. Every test calls `my_heap_check()` aft
 | 6 `LIST_NODE` | Every free-list node is a free block inside the heap | a `next` link pointing at an allocated block, and at the stack |
 | 7 `LIST_LINKS` | `prev` and `next` links are symmetric, so the list has no repeats or cycles | a `prev` link set to NULL; a `next` link pointing back (cycle) |
 | 8 `FREE_COUNT` | The list length equals the number of free blocks found by the walk | an allocated block marked free in place |
+| 9 `ADJACENT_FREE` | No two free blocks sit next to each other (every free was coalesced) | the block after a free block marked free in place |
 
-🚧 Added once coalescing exists: no two adjacent free blocks, and no free block next to `top`.
+🚧 Not checked yet: no free block next to `top`.
 
 | **Test** | **Edge cases** | **What it checks** |
 |---|---|---|
@@ -266,9 +306,10 @@ Each `tests/test_*.c` is its own program. Every test calls `my_heap_check()` aft
 | `test_bad_free` | E10, E11 | Double free, stack and glibc pointers, misaligned, interior, region start and above-`top` pointers are ignored and never reach the free list |
 | `test_debug_free` | E10, E11 | Built with `-DMYALLOC_DEBUG`: each bad free aborts (SIGABRT); a valid free and `my_free(NULL)` do not |
 | `test_split` | E14, E15 | Remainder 32 and 48 split into an allocated front and a free back of the right size; remainder 16 and 0 do not; the remainder is reused next; two 96-byte blocks from one 224-byte block do not overlap |
-| `test_corrupt` | E35, E13 | The only test that corrupts the heap on purpose: 10 corruptions, each reported with the expected code, then repaired and checked clean; `my_heap_dump` output format |
+| `test_coalesce` | E16, E17, E18, E19, E20 | The four neighbour cases; the first block merging forward; a last block absorbed into `top` alone and after merging backwards; three neighbours freed in all six orders give one 192-byte block that `my_malloc(176)` reuses; 3000 seeded random malloc/free operations with byte patterns, ending with `top +8` and an empty list |
+| `test_corrupt` | E35, E13, E20 | The only test that corrupts the heap on purpose: 11 corruptions, each reported with the expected code, then repaired and checked clean; `my_heap_dump` output format |
 
-`test_free`, `test_bad_free`, `test_split` and `test_corrupt` run each scenario in a forked child, so every scenario starts with an empty heap.
+`test_free`, `test_bad_free`, `test_split`, `test_coalesce` and `test_corrupt` run each scenario in a forked child, so every scenario starts with an empty heap.
 `test_corrupt` prints one `my_heap_check:` line per corruption to stderr; those lines are expected.
 
 🚧 Planned: an 8-thread stress test with byte patterns.
@@ -303,7 +344,7 @@ Current layout. Files marked 🚧 do not exist yet.
 ```
 thread-safe-malloc/
 ├── include/myalloc.h       all six API declarations
-├── src/myalloc.c           my_malloc (with splitting), my_free, free list, my_heap_check, my_heap_dump; realloc and calloc are stubs
+├── src/myalloc.c           my_malloc (with splitting), my_free (with coalescing), free list, my_heap_check, my_heap_dump; realloc and calloc are stubs
 ├── tests/test_smoke.c      links the API, my_malloc(0), my_free(NULL)
 ├── tests/test_align.c      alignment 1..4096, SIZE_MAX
 ├── tests/test_exhaust.c    region limit and ENOMEM
@@ -313,6 +354,7 @@ thread-safe-malloc/
 ├── tests/test_bad_free.c   double, foreign, misaligned and interior frees are ignored
 ├── tests/test_debug_free.c the same bad frees abort with -DMYALLOC_DEBUG
 ├── tests/test_split.c      split at remainder 32/48, no split at 16/0, two blocks from one
+├── tests/test_coalesce.c   four merge cases, region start, absorb into top, six free orders, random run
 ├── tests/test_corrupt.c    deliberate corruption caught by my_heap_check; dump format
 ├── tests/check.h           CHECK, HEAP_OK and run_isolated test helpers
 ├── bench/bench.c           placeholder; 🚧 results.md
@@ -350,7 +392,6 @@ More questions with answers: [INTERVIEW_QA.md](INTERVIEW_QA.md).
 - ⚠️ One global lock, so throughput does not scale with threads
 - ⚠️ Not a drop-in replacement for `malloc` and not async-signal-safe
 - ⚠️ Invalid-free detection is best effort
-- ⚠️ Free blocks are not merged yet, so neighbouring free blocks stay separate and a large request cannot use two small free neighbours
 - ⚠️ A split leaves at most 16 bytes of waste inside an allocated block (remainder 16 is not split)
 - ⚠️ ASan and Valgrind cannot see bugs inside the region
 
@@ -371,3 +412,4 @@ More questions with answers: [INTERVIEW_QA.md](INTERVIEW_QA.md).
 | 3 | `my_free`, doubly linked LIFO free list, first-fit reuse, best-effort invalid-free handling with `MYALLOC_DEBUG` abort | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0) |
 | 4 | `my_heap_check` (8 invariants, numbered codes), `my_heap_dump`, checks after every operation, dedicated corruption test | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0) |
 | 5 | Split a reused free block when the remainder is at least 32 bytes (`take_block`), `test_split` for E14 and E15 | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0) |
+| 6 | Boundary-tag coalescing (`coalesce`), absorption into `top`, region-start case, checker rule 9 `ADJACENT_FREE`, `test_coalesce` for E16 to E20 | `make test`, `make asan`, `make tsan`, `make valgrind` (all passed) |

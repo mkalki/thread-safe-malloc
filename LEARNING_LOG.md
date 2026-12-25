@@ -46,3 +46,14 @@ What each prompt taught, in plain terms.
 - The remainder goes to the list head (LIFO), so the next small request takes it. One freed 224-byte block served two 96-byte requests and left 32 free.
 - A test that said "the block is used whole" had to change, because the rule changed on purpose. The new version checks the split pieces instead of the old size.
 - `run_isolated` ends the child with `_exit`, which skips the stdout flush. Output printed in the child must be flushed by hand, or it is lost when stdout goes to a file.
+
+## Prompt 6: Coalescing
+- Boundary tags make both neighbours reachable in O(1) with no list walk. The next block's header is at `header + size`. The previous block's footer is the word right before our header (`header - 8`), and its size gives the previous header: `header - previous size`.
+- A neighbour that gets absorbed must be unlinked from the free list *before* the merged block is written. Otherwise the list still points into the middle of the new big block.
+- After a merge, the header and the footer must both be rewritten. The footer moves to the end of the merged block (`new header + new size - 8`). The old footers inside the block are now just payload bytes.
+- The first block has no previous neighbour. The word before its header is the 8-byte pad at the region start, which `mmap` filled with zero. Zero looks like "size 0, free", so reading it would compute `previous header = header - 0` and unlink a block that is not on the list. The `hdr != first_header()` check prevents that.
+- The last block has no next neighbour, because `header + size == top`. Instead of listing that block, `top` moves down to its header, and the memory goes back to bump allocation.
+- Freeing three neighbours in any of the six orders must give one 192-byte block. Every order uses a different mix of the four cases, so the six orders test all of them together.
+- "No two adjacent free blocks" is the invariant that coalescing promises. The checker now enforces it, so a missed merge anywhere in any test fails right away.
+- Coalescing broke older tests that freed neighbouring blocks and expected them back one by one. Allocated spacer blocks between them keep the old assertions unchanged.
+- Some old corruption tests freed the last block and expected it on the list. Now it is absorbed into `top`, so they needed one more allocated block after it.
