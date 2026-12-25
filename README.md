@@ -152,7 +152,7 @@ request  header @       offset   size   alloc
 - ✅ Pageable (malloc, `my_malloc`) vs pinned host-to-device and device-to-host bandwidth, 1 to 256 MiB: `make cuda` on a Colab Tesla T4, output in `cuda/results.md` (three runs)
 - ✅ All runtime calls go through `cuda/gpu_runtime.h` (CUDA by default, HIP with `-DUSE_HIP`)
 - ⚠️ HIP path: not tested, never compiled or run on AMD hardware
-- 🚧 `cudaHostRegister` on each `my_malloc` buffer (the `my_malloc+register` row): written, not yet built with `nvcc` or run; it registers each buffer, not the whole region
+- ✅ `cudaHostRegister` on each `my_malloc` buffer (the `my_malloc+register` row): `make cuda` on a Colab T4, 73% to 93% of pinned H2D and 73% to 95% of pinned D2H across two runs (lowest at 1 to 2 MiB, about 92% to 94% at 128 MiB), about 2.4x plain `my_malloc` at 128 MiB (`cuda/results.md`). It registers each buffer, not the whole region, and does not fully reach pinned speed
 
 ## 🔧 System Design
 Flow diagrams are added as each feature is built and verified.
@@ -569,4 +569,5 @@ does not match the node we came from, so the walk stops with `LIST_LINKS`. A len
 | 12 | `cuda/pinned.cu`, `cuda/gpu_runtime.h` (CUDA, HIP not tested), `make cuda` target; no GPU run yet | syntax check with `g++ -fsyntax-only` against a fake header only; not built with `nvcc` |
 | 12b | First `make cuda` run on a Colab Tesla T4; fixed `cudaMemcpyKind` compile error found by `nvcc`; `cuda/results.md` | `make cuda` on Colab built and printed the table with no error, output in `cuda/results.md` (HIP not tested) | 
 | 12c | Two more `make cuda` runs on a Colab Tesla T4 with driver, `nvcc`, CPU and date recorded; `cuda/results.md` now holds three runs and the run-to-run range | `make cuda` and `./build/pinned` on Colab, output in `cuda/results.md` (HIP not tested) | 
-| 12d | `my_malloc+register` row (`cudaHostRegister`) and break-it switches written; not built with `nvcc`, not run | syntax check with `g++ -fsyntax-only` against a fake header in four configurations; Colab run pending |
+| 12d | `my_malloc+register` row (`cudaHostRegister`) and break-it switches written; not built with `nvcc`, not run | syntax check with `g++ -fsyntax-only` against a fake header in four configurations; Colab run pending | 
+| 12e | `my_malloc+register` measured on a Colab T4; break-it runs (no warm-up with 1 and with 11 copies, no `cudaEventSynchronize`) recorded in `cuda/results.md` | `make cuda` and `make cuda NVCC_EXTRA=...` on Colab, output in `cuda/results.md` (one run each; HIP not tested) |

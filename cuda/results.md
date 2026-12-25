@@ -64,11 +64,42 @@ The GPU model and CUDA version are the same in all three runs. Whether A used th
 - A T4 uses PCIe 3.0 x16, which peaks near 15.75 GB/s (a spec figure, not measured here). Pinned reached 12.3 to 13.2 GB/s.
 - `my_malloc` at 256 MiB is skipped because the allocator region is exactly 256 MiB, so a 256 MiB request cannot fit (E43). It is not a CUDA failure.
 
+## Stretch: `my_malloc+register` (run D, one run)
+Each `my_malloc` buffer is page-locked with `cudaHostRegister` after allocation and unregistered before `my_free`. Registration time is not included in the timing. This is per buffer, not the whole region (see `DESIGN.md`). Run D is a separate `make cuda` run in the first Colab notebook (it was at commit `ee8d1a1` before the pull); `nvidia-smi` was not captured for it. The GPU and CUDA version printed are the same as before.
+
+| Size (MiB) | my_malloc H2D | register H2D | pinned H2D | my_malloc D2H | register D2H | pinned D2H |
+|---|---|---|---|---|---|---|
+| 1 | 3.36 | 8.80 | 10.69 | 3.04 | 9.68 | 11.40 |
+| 2 | 4.06 | 9.25 | 11.45 | 3.50 | 10.22 | 12.27 |
+| 4 | 4.29 | 9.33 | 11.74 | 3.65 | 10.46 | 12.56 |
+| 8 | 4.49 | 9.61 | 11.92 | 3.92 | 10.84 | 12.70 |
+| 16 | 4.94 | 10.66 | 12.10 | 4.33 | 11.88 | 12.98 |
+| 32 | 4.62 | 11.40 | 12.28 | 3.85 | 12.43 | 13.08 |
+| 64 | 4.76 | 10.61 | 12.21 | 4.39 | 11.59 | 13.09 |
+| 128 | 4.67 | 11.38 | 12.30 | 4.27 | 12.30 | 13.13 |
+| 256 | skipped | skipped | 12.32 | skipped | skipped | 13.14 |
+
+- Registered `my_malloc` buffers reached 79% to 93% of pinned H2D and 83% to 95% of pinned D2H in run D. At 128 MiB that is about 2.4x the plain `my_malloc` H2D (11.38 vs 4.67 GB/s).
+- They did not fully reach pinned speed. The reason for the gap was not measured.
+- Run E (a second plain `make cuda`, same session as the break-it runs) repeats this. At 128 MiB: register H2D 11.39 and D2H 12.34, pinned 12.33 and 13.13. At 1 MiB: register 7.85 and 8.50, pinned 10.72 and 11.61. Across runs D and E the ratio to pinned is 73% to 93% for H2D and 73% to 95% for D2H. It is lowest at 1 to 2 MiB (about 73% to 76%) and highest at 128 MiB (about 92% to 94%). The cause of the size trend was not measured.
+- The dip at 64 MiB in run D was not repeated: 64 MiB register H2D reads 10.61, 10.71 and 11.18 and 32 MiB reads 11.40, 11.03 and 10.50 across runs D, E and the no-warm-up run.
+- `cudaHostRegister` accepted 16-byte-aligned (not page-aligned) pointers.
+- 256 MiB is skipped because `my_malloc` fails first.
+
+## Break-it exercise (one run each; these builds print a BROKEN BUILD banner and are NOT results)
+Same Colab session as run D.
+
+**No warm-up, `N_RUNS=1`** (`make cuda NVCC_EXTRA="-DBREAK_NO_WARMUP -DN_RUNS=1"`): the first cells dropped, for example 1 MiB `malloc` H2D 2.67 (normal run D: 3.33) and D2H 1.63 (3.02). Single samples scattered, for example 256 MiB pinned H2D 10.99 (12.32) and 8 MiB `malloc` D2H 5.71 (3.80). Two things were changed at once (no warm-up and one copy instead of 11), so this run cannot separate the warm-up effect from single-sample noise.
+
+**No warm-up, 11 copies** (`NVCC_EXTRA="-DBREAK_NO_WARMUP"`): the numbers match a plain run within noise, and they are not lower anywhere. 1 MiB `malloc` H2D / D2H 3.53 / 3.34 (plain run E: 3.31 / 3.23); 1 MiB pinned 10.97 / 11.69 (10.72 / 11.61); 256 MiB pinned H2D 12.31 (12.33). The median of 11 ignores one slow first sample, so the warm-up copy is not needed for the median here. It matters for a mean or a small number of copies. The first copy being slow because of one-time setup is consistent with the `N_RUNS=1` run but was not proven, and its cause was not measured. The CUDA context is already created before the first timed copy.
+
+**No `cudaEventSynchronize`** (`NVCC_EXTRA="-DBREAK_NO_SYNC"`): every cell printed `error`, with `gpu_EventElapsedTime(&ms, start, stop) failed: device not ready`, twice per cell (one for H2D, one for D2H, both from the warm-up copy). The stop event is queued behind the copy and the host reads it before the GPU has processed it. All memory kinds failed.
+
 ## Limits of this result
 - Three runs on shared Colab VMs. B and C come from one notebook and are not independent. No standard deviation was computed.
-- The `cudaHostRegister` stretch was not done, so there is no data on whether `my_malloc` buffers can reach pinned speeds.
+- The `cudaHostRegister` stretch was run once (run D) and registers each buffer, not the whole region. Registration cost and the gap to pinned were not measured.
 - The reason pageable is slower (driver staging copy) is the expected mechanism and was not measured.
-- The "break it" exercise (removing the warm-up copy and `cudaEventSynchronize`) has not been done.
+- The break-it exercise was done once, and the warm-up effect was not isolated (see above).
 
 ## HIP path
 Not tested. No run on AMD hardware has been done.
