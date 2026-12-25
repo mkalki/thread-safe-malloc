@@ -96,7 +96,7 @@ static int test_lifo_and_count(void) {
 /*
  * First fit, not best fit: with a 96-byte block at the head and a 32-byte
  * block behind it, a 32-byte request takes the 96-byte head block.
- * The block is used whole (no splitting yet).
+ * The rest (96 - 32 = 64) is split off and pushed on the list head.
  */
 static int test_first_fit(void) {
     void *small = my_malloc(16); /* 32-byte block */
@@ -111,16 +111,29 @@ static int test_first_fit(void) {
     HEAP_OK();
     CHECK(q == big, "first fit must take the head block that fits");
     size_t size = *(size_t *)((unsigned char *)q - 8) & ~(size_t)15;
-    CHECK(size == 96, "reused block must keep its size (no split), got %zu", size);
+    /* 96 - 32 = 64 >= 32, so the block is split: q keeps 32, 64 is pushed. */
+    CHECK(size == 32, "96-byte block must be split to 32, got %zu", size);
 
     /* A request no free block can hold skips the list and uses top. */
     void *r = my_malloc(200);
     HEAP_OK();
     CHECK(r != small && (unsigned char *)r > (unsigned char *)big, "too-big request must use top");
 
+    /* List is now: 64-byte remainder (head) -> small. First fit takes the head. */
     void *s = my_malloc(16);
     HEAP_OK();
-    CHECK(s == small, "the remaining small block must be reused");
+    CHECK((unsigned char *)s == (unsigned char *)q + 32,
+          "first fit must take the 64-byte remainder at q + 32");
+    void *t = my_malloc(16); /* head is now the 32-byte leftover of that split */
+    HEAP_OK();
+    CHECK((unsigned char *)t == (unsigned char *)s + 32, "second remainder must be reused");
+    void *u = my_malloc(16);
+    HEAP_OK();
+    CHECK(u == small, "the original small block must be reused last");
+    my_free(t);
+    HEAP_OK();
+    my_free(u);
+    HEAP_OK();
     my_free(q);
     HEAP_OK();
     my_free(r);
