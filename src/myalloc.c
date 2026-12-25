@@ -402,12 +402,37 @@ void *my_realloc(void *ptr, size_t size) {
     return realloc_unlocked(ptr, size);
 }
 
-/* Stub: calloc is not implemented yet. */
+/*
+ * nmemb * size, zeroed. Steps:
+ *   1. 0 items or 0 bytes each: NULL, same rule as malloc(0).
+ *   2. Overflow: nmemb * size wraps past SIZE_MAX exactly when
+ *      size > SIZE_MAX / nmemb (integer division, nmemb != 0). Checking by
+ *      division never multiplies, so the check itself cannot overflow.
+ *   3. malloc the product (it rejects sizes above the region with ENOMEM).
+ *   4. memset exactly `total` bytes to 0, always. A block from the free list
+ *      holds old user data and the free-list links. Memory taken from top
+ *      may also be dirty, because top moves back down when a block is freed
+ *      next to it. So "fresh from mmap" is never assumed.
+ */
+static void *calloc_unlocked(size_t nmemb, size_t size) {
+    if (nmemb == 0 || size == 0) {
+        return NULL;
+    }
+    if (size > SIZE_MAX / nmemb) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    size_t total = nmemb * size;
+    void *p = malloc_unlocked(total);
+    if (p == NULL) {
+        return NULL; /* errno set by malloc_unlocked */
+    }
+    memset(p, 0, total);
+    return p;
+}
+
 void *my_calloc(size_t nmemb, size_t size) {
-    (void)nmemb;
-    (void)size;
-    errno = ENOMEM;
-    return NULL;
+    return calloc_unlocked(nmemb, size);
 }
 
 /* ---- Heap checker and dump ---- */
