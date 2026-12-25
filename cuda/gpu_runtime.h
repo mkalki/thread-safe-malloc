@@ -39,6 +39,11 @@ typedef hipMemcpyKind    gpu_MemcpyKind_t;
 #define gpu_EventSynchronize    hipEventSynchronize
 #define gpu_EventElapsedTime    hipEventElapsedTime
 #define gpu_FreeHost            hipHostFree
+#define gpu_HostUnregister      hipHostUnregister
+/* Page-locks memory that was allocated by someone else (for example my_malloc). */
+static inline gpu_Error_t gpu_HostRegister(void *p, size_t n) {
+    return hipHostRegister(p, n, hipHostRegisterDefault);
+}
 /* hipHostMalloc takes a flags argument that cudaMallocHost does not have. */
 static inline gpu_Error_t gpu_MallocHost(void **p, size_t n) {
     return hipHostMalloc(p, n, hipHostMallocDefault);
@@ -68,6 +73,11 @@ typedef cudaMemcpyKind     gpu_MemcpyKind_t; /* an enum in C++, so it cannot be 
 #define gpu_EventSynchronize    cudaEventSynchronize
 #define gpu_EventElapsedTime    cudaEventElapsedTime
 #define gpu_FreeHost            cudaFreeHost
+#define gpu_HostUnregister      cudaHostUnregister
+/* Page-locks memory that was allocated by someone else (for example my_malloc). */
+static inline gpu_Error_t gpu_HostRegister(void *p, size_t n) {
+    return cudaHostRegister(p, n, cudaHostRegisterDefault);
+}
 static inline gpu_Error_t gpu_MallocHost(void **p, size_t n) {
     return cudaMallocHost(p, n);
 }

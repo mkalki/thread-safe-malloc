@@ -20,11 +20,18 @@ extern "C" {
 #include "myalloc.h"
 }
 
-#define N_RUNS 11 /* odd, so the median is one real measurement */
+/* Odd, so the median is one real measurement. Override with -DN_RUNS=1 for the break-it exercise. */
+#ifndef N_RUNS
+#define N_RUNS 11
+#endif
 #define MIB ((size_t)1024 * 1024)
 
-enum Kind { KIND_MALLOC, KIND_MY_MALLOC, KIND_PINNED, KIND_COUNT };
-static const char *kind_name[KIND_COUNT] = {"malloc", "my_malloc", "pinned"};
+/*
+ * KIND_MY_MALLOC_REG is the stretch: a my_malloc buffer page-locked with
+ * cudaHostRegister. Registration time is NOT part of the timed copies.
+ */
+enum Kind { KIND_MALLOC, KIND_MY_MALLOC, KIND_PINNED, KIND_MY_MALLOC_REG, KIND_COUNT };
+static const char *kind_name[KIND_COUNT] = {"malloc", "my_malloc", "pinned", "my_malloc+register"};
 
 /* Returns NULL on failure; the caller then skips this kind for this size (E43). */
 static void *alloc_host(Kind kind, size_t bytes) {
@@ -33,6 +40,14 @@ static void *alloc_host(Kind kind, size_t bytes) {
     case KIND_MALLOC:    return malloc(bytes);
     case KIND_MY_MALLOC: return my_malloc(bytes); /* NULL at 256 MiB: region is exactly 256 MiB */
     case KIND_PINNED:    return GPU_OK(gpu_MallocHost(&p, bytes)) ? p : NULL;
+    case KIND_MY_MALLOC_REG:
+        p = my_malloc(bytes);
+        if (p == NULL) return NULL;
+        if (!GPU_OK(gpu_HostRegister(p, bytes))) { /* the pages stay pageable: skip this cell */
+            my_free(p);
+            return NULL;
+        }
+        return p;
     default:             return NULL;
     }
 }
@@ -40,7 +55,10 @@ static void *alloc_host(Kind kind, size_t bytes) {
 static void free_host(Kind kind, void *p) {
     if (kind == KIND_MALLOC) free(p);
     else if (kind == KIND_MY_MALLOC) my_free(p);
-    else GPU_OK(gpu_FreeHost(p));
+    else if (kind == KIND_MY_MALLOC_REG) { /* unlock the pages BEFORE giving the block back */
+        GPU_OK(gpu_HostUnregister(p));
+        my_free(p);
+    } else GPU_OK(gpu_FreeHost(p));
 }
 
 /* One copy timed with events. Returns elapsed milliseconds, or -1.0 on error. */
@@ -50,7 +68,9 @@ static double timed_copy(void *dst, const void *src, size_t bytes, gpu_MemcpyKin
     if (!GPU_OK(gpu_EventRecord(start, 0))) return -1.0;
     if (!GPU_OK(gpu_Memcpy(dst, src, bytes, dir))) return -1.0;
     if (!GPU_OK(gpu_EventRecord(stop, 0))) return -1.0;
+#ifndef BREAK_NO_SYNC /* break-it switch: leave this out and the stop event may not be done yet */
     if (!GPU_OK(gpu_EventSynchronize(stop))) return -1.0; /* wait, THEN read the time */
+#endif
     if (!GPU_OK(gpu_EventElapsedTime(&ms, start, stop))) return -1.0;
     return (double)ms;
 }
@@ -64,7 +84,9 @@ static int cmp_double(const void *a, const void *b) {
 static double median_gbps(void *dst, const void *src, size_t bytes, gpu_MemcpyKind_t dir,
                           gpu_Event_t start, gpu_Event_t stop) {
     double ms[N_RUNS];
+#ifndef BREAK_NO_WARMUP /* break-it switch: without it the first timed copy pays the one-time setup */
     if (timed_copy(dst, src, bytes, dir, start, stop) < 0) return -1.0; /* warm-up, discarded */
+#endif
     for (int i = 0; i < N_RUNS; i++) {
         ms[i] = timed_copy(dst, src, bytes, dir, start, stop);
         if (ms[i] < 0) return -1.0;
@@ -124,6 +146,12 @@ int main(void) {
         return 1;
     }
     if (!print_device_info()) return 1;
+#ifdef BREAK_NO_WARMUP
+    printf("*** BROKEN BUILD (break-it exercise): no warm-up copy. Do not report these numbers. ***\n");
+#endif
+#ifdef BREAK_NO_SYNC
+    printf("*** BROKEN BUILD (break-it exercise): no cudaEventSynchronize. Do not report these numbers. ***\n");
+#endif
 
     gpu_Event_t start, stop;
     if (!GPU_OK(gpu_EventCreate(&start)) || !GPU_OK(gpu_EventCreate(&stop))) return 1;

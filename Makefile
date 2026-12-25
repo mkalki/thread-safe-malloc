@@ -1,5 +1,7 @@
 CC         ?= cc
 NVCC       ?= nvcc
+# Extra nvcc flags, for the break-it exercise: make cuda NVCC_EXTRA=-DBREAK_NO_WARMUP
+NVCC_EXTRA ?=
 CFLAGS     := -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -pthread -Iinclude
 TEST_OPT   := -g -O0
 BENCH_OPT  := -O2
@@ -64,7 +66,7 @@ bench: | $(BUILD)
 cuda: | $(BUILD)
 	@command -v $(NVCC) >/dev/null 2>&1 || { echo "make cuda: $(NVCC) not found (needs the CUDA toolkit)"; exit 1; }
 	$(CC) $(CFLAGS) $(BENCH_OPT) -c $(LIB_SRC) -o $(BUILD)/myalloc_cuda.o
-	$(NVCC) -O2 -Iinclude -Icuda cuda/pinned.cu $(BUILD)/myalloc_cuda.o -Xcompiler -pthread -o $(BUILD)/pinned
+	$(NVCC) -O2 $(NVCC_EXTRA) -Iinclude -Icuda cuda/pinned.cu $(BUILD)/myalloc_cuda.o -Xcompiler -pthread -o $(BUILD)/pinned
 	./$(BUILD)/pinned
 
 clean:
