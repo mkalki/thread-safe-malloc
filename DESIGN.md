@@ -62,3 +62,6 @@ One row per decision: what was chosen, what was rejected, and the trade-off.
 | 2026-12-31 | Results are the program's own output saved to `bench/results.md`, plus a hand-written explanation | Retyping numbers into the file | No transcription errors; the explanation separates what was measured from what is only expected |
 | 2026-12-25 | One macro `GPU_OK(call)` that prints and returns 0/1; the caller decides to skip or exit | A macro that always calls exit() | Lets one size be skipped on allocation failure (E43); costs an `if` at each call site | 
 | 2026-12-25 | Median of 11 timed copies after one warm-up, per size, kind and direction | Mean of N | Median ignores one-off stalls; 11 is odd so the median is a real sample | 
+ 
+| 2026-12-25 | Stretch registers each `my_malloc` buffer with `cudaHostRegister`, outside the timed copies | Register the whole 256 MiB region as in ARCHITECTURE.md | The allocator does not expose its region base, so that needs a new public function or a guess from the first pointer; per-buffer needs no allocator change but pins a buffer at a time | 
+| 2026-12-25 | Break-it switches `-DBREAK_NO_WARMUP` and `-DBREAK_NO_SYNC`, off by default, print a BROKEN BUILD banner | Edit the file by hand on Colab | Reversible and cannot be mistaken for a real result; adds two `#ifndef` blocks to the code |
