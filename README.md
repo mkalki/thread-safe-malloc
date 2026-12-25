@@ -3,7 +3,7 @@
 A small thread-safe `malloc` / `free` / `realloc` / `calloc` for Linux x86-64, written in C11, with a heap consistency checker, a glibc benchmark and a CUDA
 experiment comparing pageable and pinned host memory. It exists to show how heap memory, alignment, locking and DMA transfers actually work.
 
-**Status:** 🚧 In development. `my_malloc` hands out 16-byte aligned blocks from a mmap region (`make test`); free, realloc, calloc and the heap checker are stubs, and there is no lock yet.
+**Status:** 🚧 In development. `my_malloc` and `my_free` work with an explicit free list (`make test`); blocks are not split or merged yet, realloc, calloc and the heap checker are stubs, and there is no lock yet.
 **Legend:** ✅ done and verified · 🚧 planned · ⚠️ known limitation
 
 ## 📋 Table of Contents
@@ -26,7 +26,8 @@ experiment comparing pageable and pinned host memory. It exists to show how heap
 ## 🎯 Overview
 ### Core Goals
 - ✅ Return 16-byte aligned memory from a private `mmap` region (`make test`)
-- 🚧 Reuse memory with an explicit free list, splitting and boundary-tag coalescing
+- ✅ Reuse memory with an explicit free list (`make test`)
+- 🚧 Splitting and boundary-tag coalescing
 - 🚧 Check the whole heap for corruption with a heap checker
 - 🚧 Make every function safe to call from many threads
 - 🚧 Verify with sanitizers and compare against glibc
@@ -44,7 +45,7 @@ One region of 256 MiB is reserved with `mmap` on the first `my_malloc` call. Det
 
 ```
 allocated: [header 8B][ payload ................ ][footer 8B]
-free:      [header 8B][next 8B][prev 8B][ unused ][footer 8B]   (🚧 planned)
+free:      [header 8B][next 8B][prev 8B][ unused ][footer 8B]
 header/footer = block size | allocated bit      minimum block = 32 bytes
 ```
 
@@ -81,11 +82,16 @@ request  header @       offset   size   alloc
 - ✅ `SIZE_MAX`, near-`SIZE_MAX` and larger-than-region requests return NULL with `ENOMEM`, no overflow (`make test`: `test_align`, `test_exhaust`)
 - ✅ Exhausting the region returns NULL with `ENOMEM` (`make test`: `test_exhaust`)
 - ✅ A failed `mmap` returns NULL with `ENOMEM`, no crash (`make test`: `test_mmap_fail`)
-- 🚧 Reuse after free; until then freed memory is never reused
+- ✅ Exhaust the region, free, and allocation works again (`make test`: `test_exhaust`)
 
 ### 2. **Free and Free List**
-- 🚧 `my_free` with a doubly linked LIFO free list and first-fit reuse
-- 🚧 Best-effort detection of invalid and double frees
+- ✅ `my_free` pushes the block on a doubly linked LIFO free list (`make test`: `test_free`)
+- ✅ `my_malloc` reuses the first free block that fits (first fit, not best fit), whole, before extending `top` (`make test`: `test_free`)
+- ✅ Removal from the head, middle, tail and only node of the list (`make test`: `test_free`)
+- ✅ `my_free(NULL)` does nothing (`make test`: `test_free`, `test_smoke`)
+- ✅ Double free, pointers outside the heap, misaligned and interior pointers are ignored (`make test`: `test_bad_free`)
+- ✅ Built with `-DMYALLOC_DEBUG`, each of those prints a message and calls `abort()` (`make test`: `test_debug_free`)
+- ⚠️ Detection is best effort: a double free after the block was reused, or an interior pointer whose bytes look like a valid header, is not caught
 
 ### 3. **Splitting and Coalescing**
 - 🚧 Split a block when the remainder is at least 32 bytes
@@ -113,7 +119,7 @@ request  header @       offset   size   alloc
 ## 🔧 System Design
 Flow diagrams are added as each feature is built and verified.
 
-### malloc (current: bump allocation only)
+### malloc
 ```
 my_malloc(size)
  ├─ size == 0 ? ───────────────────────────── yes ─► return NULL
@@ -122,17 +128,45 @@ my_malloc(size)
  ├─ bsize = max(32, round_up_16(size + 16))
  ├─ pthread_once: mmap the region, top = start + 8
  ├─ mmap failed ? ─────────────────────────── yes ─► errno = ENOMEM, return NULL
+ ├─ walk free list from head: first block with size >= bsize ?
+ │     yes ─► unlink it, set header/footer allocated, return header + 8 (whole block)
  ├─ bsize > end - top ? ───────────────────── yes ─► errno = ENOMEM, return NULL
- ├─ write header and footer = bsize | 1
- ├─ top += bsize
- └─ return header + 8
+ └─ header/footer = bsize | 1, top += bsize, return header + 8
 ```
-🚧 No lock and no free-list search yet.
+
+### free
+```
+my_free(ptr)
+ ├─ ptr == NULL ? ─────────────────────────────────────── yes ─► return
+ ├─ ptr outside [region start + 16, top) ? ───────────── yes ─► ignore (abort in MYALLOC_DEBUG)
+ ├─ ptr not 16-byte aligned ? ─────────────────────────── yes ─► ignore (abort in MYALLOC_DEBUG)
+ ├─ header at ptr - 8 invalid (size < 32, past top, footer != header) ? ─► ignore (abort ...)
+ ├─ allocated bit already clear (double free) ? ───────── yes ─► ignore (abort ...)
+ ├─ header/footer = size | 0
+ └─ push on free-list head: next = old head, prev = NULL, old head.prev = block
+```
+
+Real trace of `a = my_malloc(40); b = my_malloc(100); my_free(a); c = my_malloc(24);` (offsets from the region start). It was printed by a throwaway program that reads the header and link words directly, and `my_heap_dump` will replace it:
+```
+-- after b = my_malloc(100)
+   +8    size  64 ALLOC
+   +72   size 128 ALLOC
+   top  +200   free list: (empty)
+-- after my_free(a)
+   +8    size  64 FREE   next=NULL0 prev=NULL0
+   +72   size 128 ALLOC
+   top  +200   free list: +8
+-- after c = my_malloc(24)
+   +8    size  64 ALLOC
+   +72   size 128 ALLOC
+   top  +200   free list: (empty)
+```
+`c` needs a 48-byte block; the 64-byte free block fits, so `c == a`. 🚧 No lock and no splitting or merging yet.
 
 | Flow | Status |
 |---|---|
-| malloc: lock, init, first fit, split or extend `top`, mark, unlock | ✅ bump only (above); 🚧 first fit, split, lock |
-| free: lock, validate, mark free, coalesce, push or absorb into `top`, unlock | 🚧 |
+| malloc: lock, init, first fit, split or extend `top`, mark, unlock | ✅ first fit and extend `top`; 🚧 split, lock |
+| free: lock, validate, mark free, coalesce, push or absorb into `top`, unlock | ✅ validate, mark free, push; 🚧 coalesce, absorb into `top`, lock |
 | Four coalescing cases (none, previous, next, both) | 🚧 |
 | realloc: shrink, absorb next, or allocate-copy-free | 🚧 |
 | Locking: public function locks once, calls `*_unlocked` helpers | 🚧 |
@@ -182,10 +216,16 @@ Each `tests/test_*.c` is its own program. Every test calls `my_heap_check()` aft
 | `test_smoke` | E4, E9 | The API links; `my_malloc(0)` is NULL; `my_free(NULL)` is safe |
 | `test_align` | E3, E4, E6 | Sizes 1 to 4096 are 16-byte aligned and do not overlap; `SIZE_MAX`, `SIZE_MAX - 1`, `- 15`, `- 16`, `- 31`, `SIZE_MAX / 2 + 1` give NULL and `ENOMEM` |
 | `test_blocks` | E7, E8 | Header and footer hold the expected block size and allocated bit; the first payload is region start + 16 |
-| `test_exhaust` | E3, E5 (first half) | The whole region and one byte over the largest payload fail; the largest payload (region - 32) fits; then `my_malloc(1)` fails |
+| `test_exhaust` | E3, E5 | The whole region and one byte over the largest payload fail; the largest payload (region - 32) fits; then `my_malloc(1)` fails; after a free, both succeed again |
 | `test_mmap_fail` | E2 | A child process caps its address space with `RLIMIT_AS`, so the 256 MiB `mmap` fails; two calls return NULL and `ENOMEM` |
+| `test_free` | E9, E12, E13 | `my_free(NULL)` before and after setup; same-size reuse; LIFO order; each freed block comes back exactly once, then `top` is used; first fit over best fit; removal from head, middle, tail and only node |
+| `test_bad_free` | E10, E11 | Double free, stack and glibc pointers, misaligned, interior, region start and above-`top` pointers are ignored and never reach the free list |
+| `test_debug_free` | E10, E11 | Built with `-DMYALLOC_DEBUG`: each bad free aborts (SIGABRT); a valid free and `my_free(NULL)` do not |
 
-🚧 Planned: a free-and-reuse test, an 8-thread stress test with byte patterns and a dedicated corruption test.
+`test_free` and `test_bad_free` run each scenario in a forked child, so every scenario starts with an empty heap.
+⚠️ Until the heap checker exists, E13 (free-list count equals free blocks) is checked indirectly: freed blocks come back exactly once, in LIFO order.
+
+🚧 Planned: an 8-thread stress test with byte patterns and a dedicated corruption test.
 
 ### What the sanitizers can and cannot see
 ASan and Valgrind track the system `malloc`. This allocator hands out pieces of one `mmap` region, so they treat the whole region as valid and will NOT report
@@ -217,13 +257,16 @@ Current layout. Files marked 🚧 do not exist yet.
 ```
 thread-safe-malloc/
 ├── include/myalloc.h       all six API declarations
-├── src/myalloc.c           my_malloc (bump from top); the other five are stubs
+├── src/myalloc.c           my_malloc, my_free and the free list; realloc, calloc, heap check/dump are stubs
 ├── tests/test_smoke.c      links the API, my_malloc(0), my_free(NULL)
 ├── tests/test_align.c      alignment 1..4096, SIZE_MAX
 ├── tests/test_exhaust.c    region limit and ENOMEM
 ├── tests/test_blocks.c     block sizes and first-block position
 ├── tests/test_mmap_fail.c  mmap failure via RLIMIT_AS
-├── tests/check.h           CHECK and HEAP_OK test macros
+├── tests/test_free.c       free list, LIFO reuse, first fit
+├── tests/test_bad_free.c   double, foreign, misaligned and interior frees are ignored
+├── tests/test_debug_free.c the same bad frees abort with -DMYALLOC_DEBUG
+├── tests/check.h           CHECK, HEAP_OK and run_isolated test helpers
 ├── bench/bench.c           placeholder; 🚧 results.md
 ├── cuda/pinned.cu          placeholder; 🚧 gpu_runtime.h, results.md
 ├── Makefile                all, test, asan, tsan, valgrind, bench, cuda, clean
@@ -250,6 +293,7 @@ More questions with answers: [INTERVIEW_QA.md](INTERVIEW_QA.md).
 - ⚠️ One global lock, so throughput does not scale with threads
 - ⚠️ Not a drop-in replacement for `malloc` and not async-signal-safe
 - ⚠️ Invalid-free detection is best effort
+- ⚠️ Blocks are not split or merged yet, so a small request can take a large free block whole, and neighbouring free blocks stay separate
 - ⚠️ ASan and Valgrind cannot see bugs inside the region
 
 ## 🚀 Future Enhancements
@@ -266,3 +310,4 @@ More questions with answers: [INTERVIEW_QA.md](INTERVIEW_QA.md).
 | 0 | Documents and plan only | n/a |
 | 1 | Header with six declarations, stubs, Makefile targets, smoke test, DESIGN.md, LEARNING_LOG.md | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0) |
 | 2 | mmap region, alignment helpers, header/footer, bump `my_malloc`, size 0, overflow, exhaustion and mmap-failure handling | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0) |
+| 3 | `my_free`, doubly linked LIFO free list, first-fit reuse, best-effort invalid-free handling with `MYALLOC_DEBUG` abort | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0) |

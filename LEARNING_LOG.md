@@ -17,3 +17,14 @@ What each prompt taught, in plain terms.
 - Header to payload is `+ 8`; payload to header is `- 8`; footer = header + size - 8; next header = header + size.
 - `RLIMIT_AS` caps a process's virtual memory, which makes a real `mmap` fail in a test without changing the allocator.
 - ASan and Valgrind reported nothing here, but that proves little. They cannot see block boundaries inside our own mmap region.
+
+## Prompt 3: Free and free list
+- A free block stores the list links in its own payload: `next` at header + 8, `prev` at header + 16. That is why the minimum block is 32 bytes: header 8, next 8, prev 8, footer 8.
+- Unlinking a node in a doubly linked list takes four cases: head (no prev, so move the head), middle, tail (no next) and only node (both NULL). `list_remove` covers all four with two `if`s.
+- LIFO means the block freed last is reused first. With `a`, `b`, `c` freed in that order, the list is `c -> b -> a`.
+- First fit takes the first block that is big enough, not the smallest one. Without splitting, a 32-byte request can take a 96-byte block whole, which wastes 64 bytes.
+- A freed block must be unlinked before it is handed out again. Otherwise the same memory can be handed out twice.
+- Double-free detection reads the allocated bit. It works only while the block is still free. After reuse, a second free of the old pointer frees the new owner's memory, and nothing can tell.
+- An interior pointer is rejected only if the word before it does not look like a header. Zeroed payload makes that true in the test, but real data might not.
+- `fprintf` can call `malloc`, so the debug path writes its message with `write(2)`.
+- Tests that share one heap can pass by accident, because first fit may hand back a block an earlier scenario freed. Running each scenario in a forked child gives it a fresh heap.

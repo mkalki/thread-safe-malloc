@@ -15,3 +15,10 @@ One row per decision: what was chosen, what was rejected, and the trade-off.
 | 2026-12-25 | Lazy init with `pthread_once` for now | Init under the global mutex (PRD R5) | Correct for one-time setup today; Prompt 9 moves it under the lock |
 | 2026-12-25 | Test mmap failure with `RLIMIT_AS` in a forked child | A function-pointer hook around `mmap` | No test-only code in the allocator; the limit is relative to current size so sanitizers keep working |
 | 2026-12-25 | `test_blocks` reads header words directly | Wait for `my_heap_dump` (Prompt 4) | Checks E7 now; the test depends on the block layout on purpose |
+| 2026-12-25 | Doubly linked free list | Singly linked list | O(1) removal of any node (needed when coalescing removes a neighbour); costs 8 more bytes, which fit in the 32-byte minimum block |
+| 2026-12-25 | LIFO push at the head | Address-ordered list | O(1) free and good cache reuse of recently freed blocks; more fragmentation than address order |
+| 2026-12-25 | First fit | Best fit | Stops at the first block that fits, usually fast; can waste a big block on a small request (worse until splitting exists) |
+| 2026-12-25 | Free-list links stored in the free block's payload | A separate node array | No extra memory and no malloc inside the allocator; a use-after-free write can corrupt the list |
+| 2026-12-25 | Validate a free with range, alignment, header-size and header == footer checks | Keep a table of every allocated pointer | Constant time and no extra memory; cannot catch every interior or stale pointer |
+| 2026-12-25 | `MYALLOC_DEBUG` reports with `write(2)` and calls `abort()` | `fprintf(stderr, ...)` | `write` cannot call malloc; the message is plain text only |
+| 2026-12-25 | Tests run each scenario in a forked child (`run_isolated`) | One shared heap across scenarios | Each scenario starts from an empty free list, so earlier frees cannot make a test pass by accident |
