@@ -63,7 +63,8 @@ bench: | $(BUILD)
 # Needs nvcc and an NVIDIA GPU. Never part of CI.
 cuda: | $(BUILD)
 	@command -v $(NVCC) >/dev/null 2>&1 || { echo "make cuda: $(NVCC) not found (needs the CUDA toolkit)"; exit 1; }
-	$(NVCC) -O2 -Iinclude cuda/pinned.cu -o $(BUILD)/pinned
+	$(CC) $(CFLAGS) $(BENCH_OPT) -c $(LIB_SRC) -o $(BUILD)/myalloc_cuda.o
+	$(NVCC) -O2 -Iinclude -Icuda cuda/pinned.cu $(BUILD)/myalloc_cuda.o -Xcompiler -pthread -o $(BUILD)/pinned
 	./$(BUILD)/pinned
 
 clean:
