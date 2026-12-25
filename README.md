@@ -3,8 +3,8 @@
 A small thread-safe `malloc` / `free` / `realloc` / `calloc` for Linux x86-64, written in C11, with a heap consistency checker, a glibc benchmark and a CUDA
 experiment comparing pageable and pinned host memory. It exists to show how heap memory, alignment, locking and DMA transfers actually work.
 
-**Status:** 🚧 Prompt 2 of 14 — `my_malloc` hands out 16-byte aligned blocks from a mmap region (`make test`); free, realloc, calloc and the heap checker are stubs, and there is no lock yet.
-**Legend:** ✅ done and verified · 🚧 planned (prompt number shown) · ⚠️ known limitation
+**Status:** 🚧 In development. `my_malloc` hands out 16-byte aligned blocks from a mmap region (`make test`); free, realloc, calloc and the heap checker are stubs, and there is no lock yet.
+**Legend:** ✅ done and verified · 🚧 planned · ⚠️ known limitation
 
 ## 📋 Table of Contents
 - [Overview](#-overview)
@@ -25,12 +25,12 @@ experiment comparing pageable and pinned host memory. It exists to show how heap
 
 ## 🎯 Overview
 ### Core Goals
-- 🚧 Prompt 2: return 16-byte aligned memory from a private `mmap` region
-- 🚧 Prompts 3, 5, 6: reuse memory with an explicit free list, splitting and boundary-tag coalescing
-- 🚧 Prompt 4: check the whole heap for corruption with a heap checker
-- 🚧 Prompt 9: make every function safe to call from many threads
-- 🚧 Prompts 10, 11: verify with sanitizers and compare against glibc
-- 🚧 Prompt 12: measure how pageable and pinned memory change GPU transfer speed
+- ✅ Return 16-byte aligned memory from a private `mmap` region (`make test`)
+- 🚧 Reuse memory with an explicit free list, splitting and boundary-tag coalescing
+- 🚧 Check the whole heap for corruption with a heap checker
+- 🚧 Make every function safe to call from many threads
+- 🚧 Verify with sanitizers and compare against glibc
+- 🚧 Measure how pageable and pinned memory change GPU transfer speed
 
 ## 🏗️ Architecture
 One region of 256 MiB is reserved with `mmap` on the first `my_malloc` call. Details in [ARCHITECTURE.md](ARCHITECTURE.md).
@@ -44,11 +44,11 @@ One region of 256 MiB is reserved with `mmap` on the first `my_malloc` call. Det
 
 ```
 allocated: [header 8B][ payload ................ ][footer 8B]
-free:      [header 8B][next 8B][prev 8B][ unused ][footer 8B]   (🚧 Prompt 3)
+free:      [header 8B][next 8B][prev 8B][ unused ][footer 8B]   (🚧 planned)
 header/footer = block size | allocated bit      minimum block = 32 bytes
 ```
 
-Real blocks after six `my_malloc` calls, printed by `tests/test_blocks.c` (`make test`). It reads the header words directly, because `my_heap_dump` comes in Prompt 4.
+Real blocks after six `my_malloc` calls, printed by `tests/test_blocks.c` (`make test`). The test reads the header words directly until `my_heap_dump` exists.
 ```
 region start 0x79fc4ee00000
 request  header @       offset   size   alloc
@@ -81,39 +81,39 @@ request  header @       offset   size   alloc
 - ✅ `SIZE_MAX`, near-`SIZE_MAX` and larger-than-region requests return NULL with `ENOMEM`, no overflow (`make test`: `test_align`, `test_exhaust`)
 - ✅ Exhausting the region returns NULL with `ENOMEM` (`make test`: `test_exhaust`)
 - ✅ A failed `mmap` returns NULL with `ENOMEM`, no crash (`make test`: `test_mmap_fail`)
-- 🚧 Prompt 3: reuse after free; until then freed memory is never reused
+- 🚧 Reuse after free; until then freed memory is never reused
 
 ### 2. **Free and Free List**
-- 🚧 Prompt 3: `my_free` with a doubly linked LIFO free list and first-fit reuse
-- 🚧 Prompt 3: best-effort detection of invalid and double frees
+- 🚧 `my_free` with a doubly linked LIFO free list and first-fit reuse
+- 🚧 Best-effort detection of invalid and double frees
 
 ### 3. **Splitting and Coalescing**
-- 🚧 Prompt 5: split a block when the remainder is at least 32 bytes
-- 🚧 Prompt 6: merge with previous and next free blocks using boundary tags, absorb into `top`
+- 🚧 Split a block when the remainder is at least 32 bytes
+- 🚧 Merge with previous and next free blocks using boundary tags, absorb into `top`
 
 ### 4. **Realloc and Calloc**
-- 🚧 Prompt 7: `my_realloc` (shrink, grow in place, or move)
-- 🚧 Prompt 8: `my_calloc` with multiplication overflow check
+- 🚧 `my_realloc` (shrink, grow in place, or move)
+- 🚧 `my_calloc` with multiplication overflow check
 
 ### 5. **Thread Safety**
-- 🚧 Prompt 9: one global mutex, internal `*_unlocked` helpers, thread-safe initialization
+- 🚧 One global mutex, internal `*_unlocked` helpers, thread-safe initialization
 
 ### 6. **Debugging Tools**
-- 🚧 Prompt 4: `my_heap_check()` and `my_heap_dump()`
+- 🚧 `my_heap_check()` and `my_heap_dump()`
 
 ### 7. **Verification**
-- 🚧 Prompt 10: UBSan, TSan, ASan and Valgrind targets, plus CI
+- 🚧 UBSan, TSan, ASan and Valgrind in CI
 
 ### 8. **Benchmark**
-- 🚧 Prompt 11: same seeded workload on `my_malloc` and glibc at 1, 2, 4, 8 threads
+- 🚧 Same seeded workload on `my_malloc` and glibc at 1, 2, 4, 8 threads
 
 ### 9. **CUDA Experiment**
-- 🚧 Prompt 12: pageable vs pinned host-to-device and device-to-host bandwidth
+- 🚧 Pageable vs pinned host-to-device and device-to-host bandwidth
 
 ## 🔧 System Design
 Flow diagrams are added as each feature is built and verified.
 
-### malloc (Prompt 2: bump allocation only)
+### malloc (current: bump allocation only)
 ```
 my_malloc(size)
  ├─ size == 0 ? ───────────────────────────── yes ─► return NULL
@@ -127,15 +127,15 @@ my_malloc(size)
  ├─ top += bsize
  └─ return header + 8
 ```
-🚧 No lock yet (Prompt 9) and no free-list search yet (Prompt 3).
+🚧 No lock and no free-list search yet.
 
-| Flow | Added in |
+| Flow | Status |
 |---|---|
-| malloc: lock, init, first fit, split or extend `top`, mark, unlock | Prompt 2 (bump only, above); first fit in Prompt 3, split in Prompt 5, lock in Prompt 9 |
-| free: lock, validate, mark free, coalesce, push or absorb into `top`, unlock | Prompts 3, 6 |
-| Four coalescing cases (none, previous, next, both) | Prompt 6 |
-| realloc: shrink, absorb next, or allocate-copy-free | Prompt 7 |
-| Locking: public function locks once, calls `*_unlocked` helpers | Prompt 9 |
+| malloc: lock, init, first fit, split or extend `top`, mark, unlock | ✅ bump only (above); 🚧 first fit, split, lock |
+| free: lock, validate, mark free, coalesce, push or absorb into `top`, unlock | 🚧 |
+| Four coalescing cases (none, previous, next, both) | 🚧 |
+| realloc: shrink, absorb next, or allocate-copy-free | 🚧 |
+| Locking: public function locks once, calls `*_unlocked` helpers | 🚧 |
 
 ## 🚀 Getting Started
 ### Prerequisites
@@ -144,7 +144,7 @@ my_malloc(size)
 
 ### Clone the Repository
 ```
-git clone https://github.com/<your-username>/thread-safe-malloc.git
+git clone https://github.com/mkalki/thread-safe-malloc.git
 cd thread-safe-malloc
 ```
 
@@ -156,11 +156,11 @@ make test       # every tests/test_*.c, built with -g -O0
 make asan       # same tests with -fsanitize=address,undefined
 make tsan       # same tests with -fsanitize=thread (run with ASLR off, see Makefile)
 make valgrind   # same tests under Valgrind memcheck
-make bench      # benchmark, built with -O2 (placeholder until Prompt 11)
+make bench      # benchmark, built with -O2 (placeholder for now)
 make cuda       # needs nvcc; prints "nvcc not found" and fails without it
 make clean
 ```
-- ✅ `make test` builds and passes the smoke test (`tests/test_smoke.c`)
+- ✅ `make test` builds and passes all tests in `tests/`
 - ✅ `make cuda` without `nvcc` stops with a clear message instead of a compiler error
 
 ## 📚 Usage
@@ -172,10 +172,10 @@ void *my_calloc(size_t nmemb, size_t size);
 int   my_heap_check(void);          /* 0 = consistent */
 void  my_heap_dump(FILE *out);      /* one line per block */
 ```
-🚧 Examples with real output are added from Prompt 2 onward.
+🚧 Examples with real output are added as the functions are implemented.
 
 ## 🧪 Testing
-Each `tests/test_*.c` is its own program. Every test calls `my_heap_check()` after every operation. ⚠️ The checker is a stub that always passes until Prompt 4.
+Each `tests/test_*.c` is its own program. Every test calls `my_heap_check()` after every operation. ⚠️ The checker is still a stub that always passes.
 
 | **Test** | **Edge cases** | **What it checks** |
 |---|---|---|
@@ -185,11 +185,11 @@ Each `tests/test_*.c` is its own program. Every test calls `my_heap_check()` aft
 | `test_exhaust` | E3, E5 (first half) | The whole region and one byte over the largest payload fail; the largest payload (region - 32) fits; then `my_malloc(1)` fails |
 | `test_mmap_fail` | E2 | A child process caps its address space with `RLIMIT_AS`, so the 256 MiB `mmap` fails; two calls return NULL and `ENOMEM` |
 
-🚧 Planned: a free-and-reuse test (Prompt 3), an 8-thread stress test with byte patterns (Prompt 9) and a dedicated corruption test (Prompt 4).
+🚧 Planned: a free-and-reuse test, an 8-thread stress test with byte patterns and a dedicated corruption test.
 
 ### What the sanitizers can and cannot see
 ASan and Valgrind track the system `malloc`. This allocator hands out pieces of one `mmap` region, so they treat the whole region as valid and will NOT report
-overflows or use-after-free inside it. The heap checker and ThreadSanitizer are the real correctness tools. 🚧 Demonstrated in Prompt 10.
+overflows or use-after-free inside it. The heap checker and ThreadSanitizer are the real correctness tools. 🚧 A demonstration of this blind spot is planned.
 
 ## 📈 Benchmarks and Results
 _No measurements yet._ Results appear here only from `bench/results.md` and `cuda/results.md`, with machine, tool versions and commands.
@@ -210,7 +210,7 @@ The experiment is about a hardware mechanism (DMA from page-locked memory), not 
 HIP path status: _not tested_.
 
 ## 🔄 CI
-🚧 Prompt 10: GitHub Actions on `ubuntu-24.04` runs `make test`, `make asan`, `make tsan`, `make valgrind`. No benchmarks and no CUDA in CI.
+🚧 Planned: GitHub Actions on `ubuntu-24.04` runs `make test`, `make asan`, `make tsan`, `make valgrind`. No benchmarks and no CUDA in CI.
 
 ## 📁 Project Structure
 Current layout. Files marked 🚧 do not exist yet.
@@ -219,16 +219,16 @@ thread-safe-malloc/
 ├── include/myalloc.h       all six API declarations
 ├── src/myalloc.c           my_malloc (bump from top); the other five are stubs
 ├── tests/test_smoke.c      links the API, my_malloc(0), my_free(NULL)
-├── tests/test_align.c      alignment 1..4096, SIZE_MAX (Prompt 2)
-├── tests/test_exhaust.c    region limit and ENOMEM (Prompt 2)
-├── tests/test_blocks.c     block sizes and first-block position (Prompt 2)
-├── tests/test_mmap_fail.c  mmap failure via RLIMIT_AS (Prompt 2)
+├── tests/test_align.c      alignment 1..4096, SIZE_MAX
+├── tests/test_exhaust.c    region limit and ENOMEM
+├── tests/test_blocks.c     block sizes and first-block position
+├── tests/test_mmap_fail.c  mmap failure via RLIMIT_AS
 ├── tests/check.h           CHECK and HEAP_OK test macros
-├── bench/bench.c           placeholder; 🚧 results.md in Prompt 11
-├── cuda/pinned.cu          placeholder; 🚧 gpu_runtime.h, results.md in Prompt 12
+├── bench/bench.c           placeholder; 🚧 results.md
+├── cuda/pinned.cu          placeholder; 🚧 gpu_runtime.h, results.md
 ├── Makefile                all, test, asan, tsan, valgrind, bench, cuda, clean
 ├── ARCHITECTURE.md  PRD.md  EDGE_CASES.md  DESIGN.md  LEARNING_LOG.md  INTERVIEW_QA.md
-└── 🚧 .github/workflows/ci.yml   Prompt 10
+└── 🚧 .github/workflows/ci.yml
 ```
 
 ## 🎯 Interview Talking Points
@@ -241,7 +241,7 @@ run in one process. The cost is a fixed region size. It does not make sanitizers
 Block sizes are multiples of 16, so the low 4 bits of the stored size are free for flags.
 
 ### 3. **Why one global mutex?**
-It is simple and cannot deadlock. The cost is that threads serialize. Real allocators use per-thread arenas, thread caches or size classes. 🚧 Prompt 11 measures the effect.
+It is simple and cannot deadlock. The cost is that threads serialize. Real allocators use per-thread arenas, thread caches or size classes. 🚧 The benchmark will measure the effect.
 
 More questions with answers: [INTERVIEW_QA.md](INTERVIEW_QA.md).
 
@@ -261,7 +261,7 @@ More questions with answers: [INTERVIEW_QA.md](INTERVIEW_QA.md).
 | S4 | Run the HIP path on AMD hardware |
 
 ## 🗒️ Build Log
-| **Prompt** | **What was added** | **Verified by** |
+| **Step** | **What was added** | **Verified by** |
 |---|---|---|
 | 0 | Documents and plan only | n/a |
 | 1 | Header with six declarations, stubs, Makefile targets, smoke test, DESIGN.md, LEARNING_LOG.md | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0) |
