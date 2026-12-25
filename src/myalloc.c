@@ -30,7 +30,9 @@ static uint8_t *region_start; /* NULL if mmap failed */
 static uint8_t *region_end;   /* one past the last usable byte */
 static uint8_t *top;          /* where the next new block's header goes */
 static size_t *free_head;     /* header of the first free block, NULL if empty */
-static pthread_once_t init_once = PTHREAD_ONCE_INIT;
+static int init_done;         /* region_init has run (it runs once, even if mmap failed) */
+/* The one global lock. Every public function takes it exactly once. */
+static pthread_mutex_t heap_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static size_t align_up(size_t n) {
     /* Caller guarantees n + 15 does not overflow. */
@@ -241,6 +243,18 @@ static void region_init(void) {
     top = region_start + WSIZE;
 }
 
+/*
+ * Map the region the first time any thread gets here. The caller holds
+ * heap_lock, so exactly one thread runs region_init. init_done is set even
+ * when mmap fails: later calls then fail the same way instead of retrying.
+ */
+static void init_unlocked(void) {
+    if (!init_done) {
+        init_done = 1;
+        region_init();
+    }
+}
+
 /* Round a request up to a block size. Caller guarantees size <= region size. */
 static size_t request_to_block(size_t size) {
     size_t bsize = align_up(size + OVERHEAD);
@@ -275,7 +289,7 @@ static void *malloc_unlocked(size_t size) {
     }
     size_t bsize = request_to_block(size);
 
-    pthread_once(&init_once, region_init);
+    init_unlocked();
     if (region_start == NULL) {
         errno = ENOMEM;
         return NULL;
@@ -300,7 +314,10 @@ static void *malloc_unlocked(size_t size) {
 }
 
 void *my_malloc(size_t size) {
-    return malloc_unlocked(size);
+    pthread_mutex_lock(&heap_lock);
+    void *p = malloc_unlocked(size);
+    pthread_mutex_unlock(&heap_lock);
+    return p;
 }
 
 static void free_unlocked(void *ptr) {
@@ -321,7 +338,9 @@ static void free_unlocked(void *ptr) {
 }
 
 void my_free(void *ptr) {
+    pthread_mutex_lock(&heap_lock);
     free_unlocked(ptr);
+    pthread_mutex_unlock(&heap_lock);
 }
 
 /*
@@ -398,8 +417,12 @@ static void *realloc_unlocked(void *ptr, size_t size) {
     return realloc_move(hdr, size);
 }
 
+/* Locks once. realloc_unlocked only calls *_unlocked helpers (E32: no nested lock). */
 void *my_realloc(void *ptr, size_t size) {
-    return realloc_unlocked(ptr, size);
+    pthread_mutex_lock(&heap_lock);
+    void *p = realloc_unlocked(ptr, size);
+    pthread_mutex_unlock(&heap_lock);
+    return p;
 }
 
 /*
@@ -432,7 +455,10 @@ static void *calloc_unlocked(size_t nmemb, size_t size) {
 }
 
 void *my_calloc(size_t nmemb, size_t size) {
-    return calloc_unlocked(nmemb, size);
+    pthread_mutex_lock(&heap_lock);
+    void *p = calloc_unlocked(nmemb, size);
+    pthread_mutex_unlock(&heap_lock);
+    return p;
 }
 
 /* ---- Heap checker and dump ---- */
@@ -517,7 +543,7 @@ static int check_list_node(size_t *hdr) {
     return MYALLOC_HEAP_OK;
 }
 
-int my_heap_check(void) {
+static int heap_check_unlocked(void) {
     if (region_start == NULL) {
         /* Nothing mapped: either no call yet, or mmap failed. */
         return free_head == NULL ? MYALLOC_HEAP_OK
@@ -573,12 +599,20 @@ int my_heap_check(void) {
     return MYALLOC_HEAP_OK;
 }
 
+/* Takes the lock, so it is safe while other threads run (E33). */
+int my_heap_check(void) {
+    pthread_mutex_lock(&heap_lock);
+    int rc = heap_check_unlocked();
+    pthread_mutex_unlock(&heap_lock);
+    return rc;
+}
+
 /* Offset of a header from the region start, for readable dumps. */
 static size_t offset_of(const void *p) {
     return (size_t)((uintptr_t)p - (uintptr_t)region_start);
 }
 
-void my_heap_dump(FILE *out) {
+static void heap_dump_unlocked(FILE *out) {
     if (region_start == NULL) {
         fprintf(out, "heap: not mapped\n");
         return;
@@ -627,4 +661,10 @@ void my_heap_dump(FILE *out) {
         }
     }
     fputc('\n', out);
+}
+
+void my_heap_dump(FILE *out) {
+    pthread_mutex_lock(&heap_lock);
+    heap_dump_unlocked(out);
+    pthread_mutex_unlock(&heap_lock);
 }
