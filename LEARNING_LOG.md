@@ -38,3 +38,11 @@ What each prompt taught, in plain terms.
 - A misaligned payload cannot come from a header change alone: every size is a multiple of 16, and a size with bit 3 set is already a flag error. The alignment check stays only as a guard.
 - stderr is unbuffered and stdout is buffered, so the checker's message can appear in the middle of a stdout line when both go to the same file.
 - Debug commands: `call my_heap_dump(stderr)` and `call my_heap_check()` in gdb.
+## Prompt 5: Splitting
+- Splitting cuts a free block in two: the front part (the request) is handed out, the back part becomes a new free block. `remainder = block size - request block size`.
+- The remainder's header goes right after our block: `rest = header + bsize`. Its footer is the old block's footer word (`header + total - 8`), rewritten with the new size.
+- Only split when the remainder is at least 32. A 16-byte piece cannot hold header, next, prev and footer, and a remainder is always a multiple of 16, so the only no-split cases are 0 and 16.
+- Order matters: unlink the old block first, then push the remainder. Pushing first would leave the list pointing at a block that is about to change size.
+- The remainder goes to the list head (LIFO), so the next small request takes it. One freed 224-byte block served two 96-byte requests and left 32 free.
+- A test that said "the block is used whole" had to change, because the rule changed on purpose. The new version checks the split pieces instead of the old size.
+- `run_isolated` ends the child with `_exit`, which skips the stdout flush. Output printed in the child must be flushed by hand, or it is lost when stdout goes to a file.

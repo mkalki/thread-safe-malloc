@@ -28,3 +28,7 @@ One row per decision: what was chosen, what was rejected, and the trade-off.
 | 2026-12-25 | Detect list cycles with the `prev` symmetry check plus a length limit | Mark visited nodes, or an O(n²) membership search | O(n) and no extra memory; relies on `head.prev == NULL` |
 | 2026-12-25 | `my_heap_dump` uses stdio on the caller's `FILE *` | `write(2)` | The API takes a `FILE *`; dump is a debug tool, not called from allocation paths |
 | 2026-12-25 | All deliberate corruption lives in `test_corrupt.c`, one forked child per case | Corrupt inside the normal tests | E35: normal tests never see a damaged heap; each case is repaired and re-checked |
+| 2026-12-26 | Split only when the remainder is at least 32 (`MIN_BLOCK`) | Always split, or split above a larger threshold such as 64 | Every remainder can hold its free-list links; a 16-byte remainder stays inside the allocated block as waste |
+| 2026-12-26 | Keep the front of the block, free the back | Keep the back, free the front | The returned pointer stays at the old block's start and only one new header is written; the remainder is always next to the allocated part |
+| 2026-12-26 | Push the remainder on the list head | Put it back at the old block's list position | Same O(1) LIFO push as free; list order changes after a split |
+| 2026-12-26 | One `take_block` helper does unlink, split and mark | Inline the split in `my_malloc` | Realloc's shrink path can reuse it later; one place to read the split formula |

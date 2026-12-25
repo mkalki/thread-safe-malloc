@@ -3,7 +3,7 @@
 A small thread-safe `malloc` / `free` / `realloc` / `calloc` for Linux x86-64, written in C11, with a heap consistency checker, a glibc benchmark and a CUDA
 experiment comparing pageable and pinned host memory. It exists to show how heap memory, alignment, locking and DMA transfers actually work.
 
-**Status:** 🚧 In development. `my_malloc`, `my_free`, `my_heap_check` and `my_heap_dump` work (`make test`); blocks are not split or merged yet, realloc and calloc are stubs, and there is no lock yet.
+**Status:** 🚧 In development. `my_malloc` (with block splitting), `my_free`, `my_heap_check` and `my_heap_dump` work (`make test`); free blocks are not merged yet, realloc and calloc are stubs, and there is no lock yet.
 **Legend:** ✅ done and verified · 🚧 planned · ⚠️ known limitation
 
 ## 📋 Table of Contents
@@ -86,7 +86,7 @@ request  header @       offset   size   alloc
 
 ### 2. **Free and Free List**
 - ✅ `my_free` pushes the block on a doubly linked LIFO free list (`make test`: `test_free`)
-- ✅ `my_malloc` reuses the first free block that fits (first fit, not best fit), whole, before extending `top` (`make test`: `test_free`)
+- ✅ `my_malloc` reuses the first free block that fits (first fit, not best fit) before extending `top` (`make test`: `test_free`)
 - ✅ Removal from the head, middle, tail and only node of the list (`make test`: `test_free`)
 - ✅ `my_free(NULL)` does nothing (`make test`: `test_free`, `test_smoke`)
 - ✅ Double free, pointers outside the heap, misaligned and interior pointers are ignored (`make test`: `test_bad_free`)
@@ -94,7 +94,10 @@ request  header @       offset   size   alloc
 - ⚠️ Detection is best effort: a double free after the block was reused, or an interior pointer whose bytes look like a valid header, is not caught
 
 ### 3. **Splitting and Coalescing**
-- 🚧 Split a block when the remainder is at least 32 bytes
+- ✅ A reused free block is split when the remainder is at least 32 bytes; the remainder goes to the free-list head (`make test`: `test_split`)
+- ✅ Remainder 32 and 48 split; remainder 16 and 0 hand out the whole block (`make test`: `test_split`)
+- ✅ Two small allocations come from one freed large block, without overlapping (`make test`: `test_split`)
+- ⚠️ A remainder of 16 bytes stays inside the allocated block as waste (internal fragmentation)
 - 🚧 Merge with previous and next free blocks using boundary tags, absorb into `top`
 
 ### 4. **Realloc and Calloc**
@@ -133,7 +136,10 @@ my_malloc(size)
  ├─ pthread_once: mmap the region, top = start + 8
  ├─ mmap failed ? ─────────────────────────── yes ─► errno = ENOMEM, return NULL
  ├─ walk free list from head: first block with size >= bsize ?
- │     yes ─► unlink it, set header/footer allocated, return header + 8 (whole block)
+ │     yes ─► unlink it; rest = size - bsize
+ │            rest >= 32 ? split: [bsize alloc][rest free, pushed on list head]
+ │                         else: whole block allocated
+ │            return header + 8
  ├─ bsize > end - top ? ───────────────────── yes ─► errno = ENOMEM, return NULL
  └─ header/footer = bsize | 1, top += bsize, return header + 8
 ```
@@ -166,11 +172,29 @@ free list: +8
   +72       size 128      alloc
 free list: empty
 ```
-`c` needs a 48-byte block; the 64-byte free block fits, so `c == a`. 🚧 No lock and no splitting or merging yet.
+`c` needs a 48-byte block; the 64-byte free block fits, so `c == a`. The remainder is 64 - 48 = 16, below 32, so the block is not split. 🚧 No lock and no merging yet.
+
+### split
+Real `my_heap_dump(stdout)` output from `tests/test_split.c` (`make test`), E15 case: one free 224-byte block serves two `my_malloc(80)` calls (96-byte blocks each).
+```
+-- E15: before (one free block of 224)
+heap: start 0x7ce999200000  top +264  end +268435456
+  +8        size 224      free   next -  prev -
+  +232      size 32       alloc
+free list: +8
+-- E15: after a = my_malloc(80); b = my_malloc(80)
+heap: start 0x7ce999200000  top +264  end +268435456
+  +8        size 96       alloc
+  +104      size 96       alloc
+  +200      size 32       free   next -  prev -
+  +232      size 32       alloc
+free list: +200
+```
+First call: 224 - 96 = 128 >= 32, split, remainder at +8 + 96 = +104. Second call: 128 - 96 = 32 >= 32, split again, remainder at +200. A 96-byte block reused by `my_malloc(64)` (80-byte block, remainder 16) is not split.
 
 | Flow | Status |
 |---|---|
-| malloc: lock, init, first fit, split or extend `top`, mark, unlock | ✅ first fit and extend `top`; 🚧 split, lock |
+| malloc: lock, init, first fit, split or extend `top`, mark, unlock | ✅ first fit, split, extend `top`; 🚧 lock |
 | free: lock, validate, mark free, coalesce, push or absorb into `top`, unlock | ✅ validate, mark free, push; 🚧 coalesce, absorb into `top`, lock |
 | Four coalescing cases (none, previous, next, both) | 🚧 |
 | realloc: shrink, absorb next, or allocate-copy-free | 🚧 |
@@ -241,9 +265,10 @@ Each `tests/test_*.c` is its own program. Every test calls `my_heap_check()` aft
 | `test_free` | E9, E12, E13 | `my_free(NULL)` before and after setup; same-size reuse; LIFO order; each freed block comes back exactly once, then `top` is used; first fit over best fit; removal from head, middle, tail and only node |
 | `test_bad_free` | E10, E11 | Double free, stack and glibc pointers, misaligned, interior, region start and above-`top` pointers are ignored and never reach the free list |
 | `test_debug_free` | E10, E11 | Built with `-DMYALLOC_DEBUG`: each bad free aborts (SIGABRT); a valid free and `my_free(NULL)` do not |
+| `test_split` | E14, E15 | Remainder 32 and 48 split into an allocated front and a free back of the right size; remainder 16 and 0 do not; the remainder is reused next; two 96-byte blocks from one 224-byte block do not overlap |
 | `test_corrupt` | E35, E13 | The only test that corrupts the heap on purpose: 10 corruptions, each reported with the expected code, then repaired and checked clean; `my_heap_dump` output format |
 
-`test_free`, `test_bad_free` and `test_corrupt` run each scenario in a forked child, so every scenario starts with an empty heap.
+`test_free`, `test_bad_free`, `test_split` and `test_corrupt` run each scenario in a forked child, so every scenario starts with an empty heap.
 `test_corrupt` prints one `my_heap_check:` line per corruption to stderr; those lines are expected.
 
 🚧 Planned: an 8-thread stress test with byte patterns.
@@ -278,7 +303,7 @@ Current layout. Files marked 🚧 do not exist yet.
 ```
 thread-safe-malloc/
 ├── include/myalloc.h       all six API declarations
-├── src/myalloc.c           my_malloc, my_free, free list, my_heap_check, my_heap_dump; realloc and calloc are stubs
+├── src/myalloc.c           my_malloc (with splitting), my_free, free list, my_heap_check, my_heap_dump; realloc and calloc are stubs
 ├── tests/test_smoke.c      links the API, my_malloc(0), my_free(NULL)
 ├── tests/test_align.c      alignment 1..4096, SIZE_MAX
 ├── tests/test_exhaust.c    region limit and ENOMEM
@@ -287,6 +312,7 @@ thread-safe-malloc/
 ├── tests/test_free.c       free list, LIFO reuse, first fit
 ├── tests/test_bad_free.c   double, foreign, misaligned and interior frees are ignored
 ├── tests/test_debug_free.c the same bad frees abort with -DMYALLOC_DEBUG
+├── tests/test_split.c      split at remainder 32/48, no split at 16/0, two blocks from one
 ├── tests/test_corrupt.c    deliberate corruption caught by my_heap_check; dump format
 ├── tests/check.h           CHECK, HEAP_OK and run_isolated test helpers
 ├── bench/bench.c           placeholder; 🚧 results.md
@@ -324,7 +350,8 @@ More questions with answers: [INTERVIEW_QA.md](INTERVIEW_QA.md).
 - ⚠️ One global lock, so throughput does not scale with threads
 - ⚠️ Not a drop-in replacement for `malloc` and not async-signal-safe
 - ⚠️ Invalid-free detection is best effort
-- ⚠️ Blocks are not split or merged yet, so a small request can take a large free block whole, and neighbouring free blocks stay separate
+- ⚠️ Free blocks are not merged yet, so neighbouring free blocks stay separate and a large request cannot use two small free neighbours
+- ⚠️ A split leaves at most 16 bytes of waste inside an allocated block (remainder 16 is not split)
 - ⚠️ ASan and Valgrind cannot see bugs inside the region
 
 ## 🚀 Future Enhancements
@@ -343,3 +370,4 @@ More questions with answers: [INTERVIEW_QA.md](INTERVIEW_QA.md).
 | 2 | mmap region, alignment helpers, header/footer, bump `my_malloc`, size 0, overflow, exhaustion and mmap-failure handling | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0) |
 | 3 | `my_free`, doubly linked LIFO free list, first-fit reuse, best-effort invalid-free handling with `MYALLOC_DEBUG` abort | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0) |
 | 4 | `my_heap_check` (8 invariants, numbered codes), `my_heap_dump`, checks after every operation, dedicated corruption test | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0) |
+| 5 | Split a reused free block when the remainder is at least 32 bytes (`take_block`), `test_split` for E14 and E15 | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0) |
