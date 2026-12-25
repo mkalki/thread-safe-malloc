@@ -4,8 +4,7 @@
 #include <stdint.h>
 
 /*
- * E3 (request larger than the region) and the exhaustion half of E5.
- * The "free, then allocate again" half of E5 needs my_free (Prompt 3).
+ * E3 (request larger than the region) and E5 (exhaust, free, allocate again).
  *
  * On a fresh region the first header sits 8 bytes in, leaving
  * REGION - 8 bytes. The largest 16-multiple block that fits is REGION - 16,
@@ -34,6 +33,19 @@ int main(void) {
     CHECK(my_malloc(1) == NULL && errno == ENOMEM,
           "allocation after exhaustion must fail with ENOMEM");
     HEAP_OK();
+
+    /* E5: after freeing, the same block is reused and allocation works again. */
+    my_free(p);
+    HEAP_OK();
+    void *q = my_malloc(MAX_PAYLOAD);
+    HEAP_OK();
+    CHECK(q == p, "the freed block must satisfy the same request again");
+    my_free(q);
+    HEAP_OK();
+    /* A small request takes the whole big block (no splitting yet). */
+    void *r = my_malloc(1);
+    HEAP_OK();
+    CHECK(r == p, "after exhaustion and free, my_malloc(1) must succeed");
 
     puts("exhaust: ok");
     return 0;

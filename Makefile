@@ -23,11 +23,13 @@ $(BUILD)/myalloc.o: $(LIB_SRC) include/myalloc.h | $(BUILD)
 $(BUILD):
 	mkdir -p $(BUILD)
 
-# $(1) = variant dir, $(2) = extra flags
+# $(1) = variant dir, $(2) = extra flags.
+# Tests named test_debug_*.c are built with -DMYALLOC_DEBUG (bad frees abort).
 define build_tests
 	@mkdir -p $(BUILD)/$(1)
 	@set -e; for t in $(TEST_NAMES); do \
-		$(CC) $(CFLAGS) $(2) tests/$$t.c $(LIB_SRC) -o $(BUILD)/$(1)/$$t; \
+		dbg=; case $$t in test_debug_*) dbg=-DMYALLOC_DEBUG;; esac; \
+		$(CC) $(CFLAGS) $(2) $$dbg tests/$$t.c $(LIB_SRC) -o $(BUILD)/$(1)/$$t; \
 	done
 endef
 
