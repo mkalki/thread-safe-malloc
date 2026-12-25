@@ -252,12 +252,196 @@ void *my_calloc(size_t nmemb, size_t size) {
     return NULL;
 }
 
-/* Stub: reports "consistent" without checking anything (heap checker not implemented yet). */
-int my_heap_check(void) {
-    return 0;
+/* ---- Heap checker and dump ---- */
+
+/* Header of the first block: region start + 8 (see region_init). */
+static size_t *first_header(void) {
+    return (size_t *)(region_start + WSIZE);
 }
 
-/* Stub: prints nothing (heap dump not implemented yet). */
+/* Report a broken invariant with write(2) (stdio may call malloc). */
+static int heap_fail(int code, const char *what, const void *where) {
+    char line[160];
+    const char prefix[] = "my_heap_check: ";
+    size_t n = 0;
+    memcpy(line, prefix, sizeof prefix - 1);
+    n = sizeof prefix - 1;
+    size_t len = strlen(what);
+    if (len > 100) {
+        len = 100;
+    }
+    memcpy(line + n, what, len);
+    n += len;
+    /* Append " at +<offset>" so the message points at the block. */
+    const char at[] = " at +";
+    memcpy(line + n, at, sizeof at - 1);
+    n += sizeof at - 1;
+    char digits[24];
+    size_t d = 0;
+    uintptr_t off = (uintptr_t)where - (uintptr_t)region_start;
+    do {
+        digits[d++] = (char)('0' + off % 10);
+        off /= 10;
+    } while (off != 0 && d < sizeof digits);
+    while (d > 0) {
+        line[n++] = digits[--d];
+    }
+    line[n++] = '\n';
+    ssize_t r = write(STDERR_FILENO, line, n);
+    (void)r;
+    return code;
+}
+
+/*
+ * Check one block header without trusting it: flags, minimum size, that the
+ * block ends at or before top, payload alignment, and header == footer.
+ * The bounds check comes before reading the footer, so a garbage size can
+ * never make us read outside the heap.
+ */
+static int check_block(size_t *hdr) {
+    size_t word = *hdr;
+    size_t size = word & ~FLAG_MASK;
+    if ((word & FLAG_MASK & ~ALLOC_BIT) != 0) {
+        return heap_fail(MYALLOC_HEAP_BAD_FLAGS, "header flag bits 1-3 set", hdr);
+    }
+    if (size < MIN_BLOCK) {
+        return heap_fail(MYALLOC_HEAP_BAD_SIZE, "block smaller than 32 bytes", hdr);
+    }
+    if (size > (size_t)(top - (uint8_t *)hdr)) {
+        return heap_fail(MYALLOC_HEAP_OUT_OF_BOUNDS, "block runs past top", hdr);
+    }
+    if (((uintptr_t)payload_of(hdr) & FLAG_MASK) != 0) {
+        return heap_fail(MYALLOC_HEAP_MISALIGNED, "payload not 16-byte aligned", hdr);
+    }
+    if (*footer_of(hdr) != word) {
+        return heap_fail(MYALLOC_HEAP_FOOTER, "footer differs from header", hdr);
+    }
+    return MYALLOC_HEAP_OK;
+}
+
+/*
+ * A free-list node must be a plausible block start inside the heap:
+ * in [first header, top), at 8 mod 16 (every header is: payload - 8),
+ * a valid block (check_block) and marked free.
+ */
+static int check_list_node(size_t *hdr) {
+    uintptr_t h = (uintptr_t)hdr;
+    if (h < (uintptr_t)first_header() || h >= (uintptr_t)top || (h & FLAG_MASK) != WSIZE) {
+        return heap_fail(MYALLOC_HEAP_LIST_NODE, "free-list node outside the heap", hdr);
+    }
+    int rc = check_block(hdr);
+    if (rc != MYALLOC_HEAP_OK) {
+        return rc;
+    }
+    if (is_allocated(hdr)) {
+        return heap_fail(MYALLOC_HEAP_LIST_NODE, "free-list node is allocated", hdr);
+    }
+    return MYALLOC_HEAP_OK;
+}
+
+int my_heap_check(void) {
+    if (region_start == NULL) {
+        /* Nothing mapped: either no call yet, or mmap failed. */
+        return free_head == NULL ? MYALLOC_HEAP_OK
+                                 : heap_fail(MYALLOC_HEAP_LIST_NODE, "free list without a heap", region_start);
+    }
+
+    /* 1. Walk every block from the first header to top. */
+    size_t free_blocks = 0;
+    size_t *hdr = first_header();
+    while ((uint8_t *)hdr < top) {
+        int rc = check_block(hdr);
+        if (rc != MYALLOC_HEAP_OK) {
+            return rc; /* stop: the size cannot be trusted to find the next block */
+        }
+        if (!is_allocated(hdr)) {
+            free_blocks++;
+        }
+        /* Next header = this header + this block's size. */
+        hdr = (size_t *)((uint8_t *)hdr + block_size(hdr));
+    }
+
+    /*
+     * 2. Walk the free list. Stop after free_blocks + 1 nodes so a cycle
+     * cannot loop forever. With prev links symmetric and head->prev NULL,
+     * no node can appear twice, so length == free_blocks means the list
+     * holds every free block exactly once.
+     */
+    size_t length = 0;
+    size_t *prev = NULL;
+    for (size_t *node = free_head; node != NULL; node = *next_link(node)) {
+        int rc = check_list_node(node);
+        if (rc != MYALLOC_HEAP_OK) {
+            return rc;
+        }
+        if (*prev_link(node) != prev) {
+            return heap_fail(MYALLOC_HEAP_LIST_LINKS, "prev link does not match", node);
+        }
+        if (length == free_blocks) {
+            /* Safety net: the prev check above already catches cycles. */
+            return heap_fail(MYALLOC_HEAP_FREE_COUNT, "free list longer than the free blocks", node);
+        }
+        prev = node;
+        length++;
+    }
+    if (length != free_blocks) {
+        return heap_fail(MYALLOC_HEAP_FREE_COUNT, "free block missing from the free list", region_start);
+    }
+    return MYALLOC_HEAP_OK;
+}
+
+/* Offset of a header from the region start, for readable dumps. */
+static size_t offset_of(const void *p) {
+    return (size_t)((uintptr_t)p - (uintptr_t)region_start);
+}
+
 void my_heap_dump(FILE *out) {
-    (void)out;
+    if (region_start == NULL) {
+        fprintf(out, "heap: not mapped\n");
+        return;
+    }
+    fprintf(out, "heap: start %p  top +%zu  end +%zu\n", (void *)region_start,
+            offset_of(top), offset_of(region_end));
+    size_t *hdr = first_header();
+    while ((uint8_t *)hdr < top) {
+        size_t word = *hdr;
+        size_t size = word & ~FLAG_MASK;
+        fprintf(out, "  +%-8zu size %-8zu %s", offset_of(hdr), size,
+                (word & ALLOC_BIT) ? "alloc" : "free ");
+        if (!(word & ALLOC_BIT) && size >= MIN_BLOCK) {
+            size_t *next = *next_link(hdr);
+            size_t *prev = *prev_link(hdr);
+            if (next != NULL) {
+                fprintf(out, "  next +%zu", offset_of(next));
+            } else {
+                fprintf(out, "  next -");
+            }
+            if (prev != NULL) {
+                fprintf(out, "  prev +%zu", offset_of(prev));
+            } else {
+                fprintf(out, "  prev -");
+            }
+        }
+        fputc('\n', out);
+        if (size < MIN_BLOCK || size > (size_t)(top - (uint8_t *)hdr)) {
+            fprintf(out, "  (corrupt size, walk stopped)\n");
+            break;
+        }
+        hdr = (size_t *)((uint8_t *)hdr + size);
+    }
+    fprintf(out, "free list:");
+    if (free_head == NULL) {
+        fprintf(out, " empty");
+    }
+    /* Bounded like the checker, so a cycle cannot loop forever. */
+    size_t limit = (size_t)(top - region_start) / MIN_BLOCK + 1;
+    for (size_t *node = free_head; node != NULL && limit > 0; node = *next_link(node), limit--) {
+        fprintf(out, " +%zu", offset_of(node));
+        uintptr_t h = (uintptr_t)node;
+        if (h < (uintptr_t)first_header() || h >= (uintptr_t)top) {
+            fprintf(out, " (outside heap, stopped)");
+            break;
+        }
+    }
+    fputc('\n', out);
 }
