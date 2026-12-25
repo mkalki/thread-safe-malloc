@@ -360,7 +360,7 @@ thread-safe-malloc/
 ├── bench/bench.c           placeholder; 🚧 results.md
 ├── cuda/pinned.cu          placeholder; 🚧 gpu_runtime.h, results.md
 ├── Makefile                all, test, asan, tsan, valgrind, bench, cuda, clean
-├── ARCHITECTURE.md  PRD.md  EDGE_CASES.md  DESIGN.md  LEARNING_LOG.md  INTERVIEW_QA.md
+├── ARCHITECTURE.md  PRD.md  EDGE_CASES.md  DESIGN.md  LEARNING_LOG.md
 └── 🚧 .github/workflows/ci.yml
 ```
 
@@ -384,8 +384,6 @@ It never trusts a size before checking the block stays below `top`, so a corrupt
 ### 5. **How does the checker catch a cycle in the free list without extra memory?**
 Every node's `prev` must equal the node visited just before it, and the head's `prev` must be NULL. If a `next` link points back to an earlier node, that node's `prev`
 does not match the node we came from, so the walk stops with `LIST_LINKS`. A length limit (the number of free blocks found by the heap walk) is a second safety net.
-
-More questions with answers: [INTERVIEW_QA.md](INTERVIEW_QA.md).
 
 ## ⚠️ Limitations
 - ⚠️ Fixed 256 MiB region; memory is never returned to the OS
