@@ -3,7 +3,7 @@
 A small thread-safe `malloc` / `free` / `realloc` / `calloc` for Linux x86-64, written in C11, with a heap consistency checker, a glibc benchmark and a CUDA
 experiment comparing pageable and pinned host memory. It exists to show how heap memory, alignment, locking and DMA transfers actually work.
 
-**Status:** 🚧 In development. `my_malloc` (with block splitting), `my_free` (with coalescing and absorption into `top`), `my_realloc` (shrink, grow in place, or move), `my_heap_check` and `my_heap_dump` work (`make test`); `my_calloc` works (overflow check, always zeroed); every public function takes one global mutex, and an 8-thread stress test passes (`make test`, `make tsan`); all tests pass under ASan with UBSan, TSan and Valgrind, which cannot see inside the region (`make asan`, `make tsan`, `make valgrind`); a CI workflow is added but has not run yet; `make bench` compares `my_malloc` with glibc at 1, 2, 4 and 8 threads (results in `bench/results.md`); `make cuda` was run once on a Colab Tesla T4 and compares malloc, `my_malloc` and pinned copies (results in `cuda/results.md`); the HIP path is not tested.
+**Status:** 🚧 In development. `my_malloc` (with block splitting), `my_free` (with coalescing and absorption into `top`), `my_realloc` (shrink, grow in place, or move), `my_heap_check` and `my_heap_dump` work (`make test`); `my_calloc` works (overflow check, always zeroed); every public function takes one global mutex, and an 8-thread stress test passes (`make test`, `make tsan`); all tests pass under ASan with UBSan, TSan and Valgrind, which cannot see inside the region (`make asan`, `make tsan`, `make valgrind`); a CI workflow is added but has not run yet; `make bench` compares `my_malloc` with glibc at 1, 2, 4 and 8 threads (results in `bench/results.md`); `make cuda` was run three times on Colab Tesla T4 GPUs and compares malloc, `my_malloc` and pinned copies (results in `cuda/results.md`); the HIP path is not tested.
 **Legend:** ✅ done and verified · 🚧 planned · ⚠️ known limitation
 
 ## 📋 Table of Contents
@@ -149,7 +149,7 @@ request  header @       offset   size   alloc
 - ✅ Same seeded workload on `my_malloc` and glibc at 1, 2, 4, 8 threads (`make bench`, results in `bench/results.md`)
 
 ### 9. **CUDA Experiment**
-- ✅ Pageable (malloc, `my_malloc`) vs pinned host-to-device and device-to-host bandwidth, 1 to 256 MiB: `make cuda` on a Colab Tesla T4, output in `cuda/results.md` (one run)
+- ✅ Pageable (malloc, `my_malloc`) vs pinned host-to-device and device-to-host bandwidth, 1 to 256 MiB: `make cuda` on a Colab Tesla T4, output in `cuda/results.md` (three runs)
 - ✅ All runtime calls go through `cuda/gpu_runtime.h` (CUDA by default, HIP with `-DUSE_HIP`)
 - ⚠️ HIP path: not tested, never compiled or run on AMD hardware
 - 🚧 `cudaHostRegister` on the `my_malloc` region (not implemented)
@@ -433,22 +433,23 @@ UBSan still checks our C code (misaligned access, bad shifts, signed overflow) a
 - Not measured: why. The global mutex is the expected cause, but no lock-wait or `perf` counters were taken.
 - glibc's run-to-run range is wide (107.75 to 299.57 Mops/s at 8 threads). One machine, one workload, one execution. Details and ranges: `bench/results.md`.
 
-CUDA, Google Colab Tesla T4, driver API and runtime 13.0, `make cuda`, median of 11 timed copies after 1 warm-up, one run. Copied from `cuda/results.md`, which also records what was not captured (driver number, `nvcc` version, CPU, date).
+Three runs on Google Colab Tesla T4 GPUs (driver 580.82.07, CUDA 13.0, Intel Xeon 2.00GHz, `make cuda`), median of 11 timed copies after 1 warm-up. Each cell shows the lowest and highest of the three runs. Full per-run tables and machine details: `cuda/results.md`.
 
-| Size (MiB) | Host memory | H2D GB/s | D2H GB/s |
+| Size (MiB) | Host memory | H2D GB/s (min to max) | D2H GB/s (min to max) |
 |---|---|---|---|
-| 1 | malloc | 3.62 | 2.97 |
-| 1 | my_malloc | 3.64 | 3.12 |
-| 1 | pinned | 10.83 | 11.57 |
-| 64 | malloc | 4.27 | 4.09 |
-| 64 | my_malloc | 4.49 | 4.26 |
-| 64 | pinned | 12.24 | 13.10 |
-| 256 | malloc | 4.54 | 4.32 |
+| 1 | malloc | 3.33 to 3.66 | 2.94 to 3.34 |
+| 1 | my_malloc | 3.43 to 3.69 | 2.92 to 3.23 |
+| 1 | pinned | 10.59 to 10.91 | 11.30 to 11.76 |
+| 64 | malloc | 4.27 to 4.72 | 4.09 to 4.39 |
+| 64 | my_malloc | 4.49 to 4.75 | 4.26 to 4.37 |
+| 64 | pinned | 12.18 to 12.32 | 13.10 to 13.13 |
+| 256 | malloc | 4.54 to 4.71 | 4.32 to 4.39 |
 | 256 | my_malloc | skipped (host allocation failed) | skipped |
-| 256 | pinned | 12.34 | 13.15 |
+| 256 | pinned | 12.33 to 12.35 | 13.14 to 13.15 |
 
-- Measured: pinned was faster than both pageable kinds at every size (at 256 MiB about 2.7x for H2D and 3.0x for D2H). `my_malloc` and `malloc` were in the same range.
-- Not measured: why pageable is slower (the driver's staging copy is the expected cause), run-to-run spread, and whether `my_malloc` buffers can reach pinned speeds.
+- Measured: pinned was faster than both pageable kinds at every size in every run (at 256 MiB about 2.6x to 2.7x for H2D and 3.0x for D2H). `my_malloc` and `malloc` were in the same range, and which one was faster changed between runs.
+- Not measured: why pageable is slower (the driver's staging copy is the expected cause), and whether `my_malloc` buffers can reach pinned speeds.
+- Two of the three runs came from one notebook, so they are not independent. No standard deviation was computed.
 - `my_malloc` at 256 MiB is skipped because the allocator region is exactly 256 MiB. The other sizes (2 to 128 MiB) are in `cuda/results.md`.
 
 ### CUDA to HIP (ROCm) equivalents
@@ -498,7 +499,7 @@ thread-safe-malloc/
 ├── tests/check.h           CHECK, HEAP_OK and run_isolated test helpers
 ├── bench/bench.c           seeded multi-thread workload, my_malloc vs glibc
 ├── bench/results.md        measured table and curve explanation
-├── cuda/pinned.cu          malloc / my_malloc / pinned copy timing (run once on a Colab T4)
+├── cuda/pinned.cu          malloc / my_malloc / pinned copy timing (run three times on Colab T4s)
 ├── cuda/gpu_runtime.h      CUDA or HIP (-DUSE_HIP) mapping and the GPU_OK error macro
 ├── cuda/results.md         measured table from the Colab T4 run
 ├── Makefile                all, test, asan, tsan, valgrind, bench, cuda, clean
@@ -539,6 +540,8 @@ does not match the node we came from, so the walk stops with `LIST_LINKS`. A len
 - ⚠️ `my_realloc` of the last block (next to `top`) always moves when it grows, even though the space after it is free
 - ⚠️ `my_realloc(p, 0)` frees and returns NULL; standard `realloc` leaves this implementation-defined, so callers should not rely on it
 - ⚠️ `my_realloc` on an invalid or already freed pointer returns NULL with `EINVAL` (best effort, like `my_free`)
+- ⚠️ The CUDA experiment cannot test a 256 MiB `my_malloc` buffer: the region is exactly 256 MiB, so that cell is skipped
+- ⚠️ CUDA results come from Colab T4 VMs only (three runs, two from one notebook); the HIP path was never run
 
 ## 🚀 Future Enhancements
 | **ID** | **Scope** |
@@ -564,4 +567,5 @@ does not match the node we came from, so the walk stops with `LIST_LINKS`. A len
 | 10 | Sanitizer targets confirmed passing, blind-spot section and one-off demo (E34), `.github/workflows/ci.yml` | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0); CI not run yet |
 | 11 | `bench/bench.c`: same seeded workload on glibc and `my_malloc` at 1, 2, 4, 8 threads, median of 5 runs; `bench/results.md` | `make bench` builds it; `./build/bench` exit 0, output saved in `bench/results.md` |
 | 12 | `cuda/pinned.cu`, `cuda/gpu_runtime.h` (CUDA, HIP not tested), `make cuda` target; no GPU run yet | syntax check with `g++ -fsyntax-only` against a fake header only; not built with `nvcc` |
-| 12b | First `make cuda` run on a Colab Tesla T4; fixed `cudaMemcpyKind` compile error found by `nvcc`; `cuda/results.md` | `make cuda` on Colab built and printed the table with no error, output in `cuda/results.md` (HIP not tested) |
+| 12b | First `make cuda` run on a Colab Tesla T4; fixed `cudaMemcpyKind` compile error found by `nvcc`; `cuda/results.md` | `make cuda` on Colab built and printed the table with no error, output in `cuda/results.md` (HIP not tested) | 
+| 12c | Two more `make cuda` runs on a Colab Tesla T4 with driver, `nvcc`, CPU and date recorded; `cuda/results.md` now holds three runs and the run-to-run range | `make cuda` and `./build/pinned` on Colab, output in `cuda/results.md` (HIP not tested) |
