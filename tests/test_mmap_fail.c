@@ -16,7 +16,7 @@
  * needs extra memory.
  */
 
-enum { OK = 0, NO_STATM = 10, NO_LIMIT, GOT_PTR, NOT_ENOMEM, GOT_PTR_AGAIN, NOT_ENOMEM_AGAIN };
+enum { OK = 0, NO_STATM = 10, NO_LIMIT, GOT_PTR, NOT_ENOMEM, GOT_PTR_AGAIN, NOT_ENOMEM_AGAIN, HEAP_BAD };
 
 static int child(void) {
     unsigned long vm_pages = 0;
@@ -42,6 +42,9 @@ static int child(void) {
     if (errno != ENOMEM) {
         return NOT_ENOMEM;
     }
+    if (my_heap_check() != 0) {
+        return HEAP_BAD;
+    }
     /* Initialisation runs once; a second call must fail the same way, not crash. */
     errno = 0;
     if (my_malloc(16) != NULL) {
@@ -51,7 +54,7 @@ static int child(void) {
         return NOT_ENOMEM_AGAIN;
     }
     if (my_heap_check() != 0) {
-        return NOT_ENOMEM_AGAIN + 1;
+        return HEAP_BAD;
     }
     return OK;
 }

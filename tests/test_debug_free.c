@@ -25,18 +25,28 @@ static void run_case(enum bad kind) {
     setrlimit(RLIMIT_CORE, &no_core);
 
     unsigned char *a = my_malloc(256);
-    if (a == NULL) {
+    if (a == NULL || my_heap_check() != 0) {
         _exit(2);
     }
     memset(a, 0, 256);
     int on_stack = 0;
     switch (kind) {
-    case DOUBLE_FREE: my_free(a); my_free(a); break;
+    case DOUBLE_FREE:
+        my_free(a);
+        if (my_heap_check() != 0) {
+            _exit(3);
+        }
+        my_free(a); /* aborts */
+        break;
     case OUTSIDE: my_free(&on_stack); break;
     case MISALIGNED: my_free(a + 1); break;
     case INTERIOR: my_free(a + 32); break;
     case VALID: my_free(a); break;
     case NULL_PTR: my_free(NULL); break;
+    }
+    /* Only the non-aborting cases get here. */
+    if (my_heap_check() != 0) {
+        _exit(3);
     }
     _exit(0);
 }
