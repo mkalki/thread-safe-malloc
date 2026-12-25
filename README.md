@@ -3,7 +3,7 @@
 A small thread-safe `malloc` / `free` / `realloc` / `calloc` for Linux x86-64, written in C11, with a heap consistency checker, a glibc benchmark and a CUDA
 experiment comparing pageable and pinned host memory. It exists to show how heap memory, alignment, locking and DMA transfers actually work.
 
-**Status:** 🚧 In development. `my_malloc` (with block splitting), `my_free` (with coalescing and absorption into `top`), `my_realloc` (shrink, grow in place, or move), `my_heap_check` and `my_heap_dump` work (`make test`); `my_calloc` works (overflow check, always zeroed); there is no lock yet.
+**Status:** 🚧 In development. `my_malloc` (with block splitting), `my_free` (with coalescing and absorption into `top`), `my_realloc` (shrink, grow in place, or move), `my_heap_check` and `my_heap_dump` work (`make test`); `my_calloc` works (overflow check, always zeroed); every public function takes one global mutex, and an 8-thread stress test passes (`make test`, `make tsan`).
 **Legend:** ✅ done and verified · 🚧 planned · ⚠️ known limitation
 
 ## 📋 Table of Contents
@@ -35,6 +35,16 @@ experiment comparing pageable and pinned host memory. It exists to show how heap
 
 ## 🏗️ Architecture
 One region of 256 MiB is reserved with `mmap` on the first `my_malloc` call. Details in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+### Concurrency
+```
+thread 1 ─┐                         ┌─ malloc_unlocked ─┐
+thread 2 ─┼─► my_malloc / my_free ──┤  free_unlocked    ├─► region, top, free list
+thread 8 ─┘   my_realloc / ...      └─ realloc_unlocked ┘
+               lock(heap_lock) once      never lock          unlock(heap_lock)
+```
+One global `pthread_mutex_t heap_lock` (`PTHREAD_MUTEX_INITIALIZER`) protects all allocator state. The region is mapped on the first call, inside the lock
+(`init_done` flag). `my_heap_check` and `my_heap_dump` take the same lock. Threads never run allocator code at the same time.
 
 ```
 ┌────────────── one mmap region (256 MiB, pages committed on first touch) ─────────────┐
@@ -116,7 +126,13 @@ request  header @       offset   size   alloc
 - ⚠️ Only `n * s` bytes are zeroed; the spare bytes of a rounded-up block are not
 
 ### 5. **Thread Safety**
-- 🚧 One global mutex, internal `*_unlocked` helpers, thread-safe initialization
+- ✅ One global mutex; each public function locks once and calls one `*_unlocked` helper, and helpers never lock (`make test`, `make tsan`: `test_threads`)
+- ✅ The region is mapped once, under the lock, when 8 threads make their first call together (20 rounds) (`make test`, `make tsan`: `test_threads` `init`)
+- ✅ 8 threads × 2000 random malloc/free/realloc with byte patterns verified before free and after realloc, no corruption and no TSan report (`make test`, `make tsan`: `test_threads` `stress`)
+- ✅ Realloc's move path calls `malloc_unlocked` and `free_unlocked`, so it never locks twice; the stress test's realloc calls finish (`make test`, `make tsan`: `test_threads` `stress`)
+- ✅ A block allocated in one thread is freed in another (`make test`, `make tsan`: `test_threads` `cross_thread_free`)
+- ✅ `my_heap_check` takes the lock, so the threads call it after every operation while others run, and once more after the join (`make test`, `make tsan`: `test_threads`)
+- ⚠️ Threads serialize on the one lock, so throughput does not grow with cores
 
 ### 6. **Debugging Tools**
 - ✅ `my_heap_check()` walks every block and the free list, returns 0 or the number of the first broken invariant, and prints one line naming it (`make test`: `test_corrupt`)
@@ -145,7 +161,7 @@ my_malloc(size)
  ├─ size > region size ? ──────────────────── yes ─► errno = ENOMEM, return NULL
  │     (checked first, so size + 16 + 15 cannot overflow)
  ├─ bsize = max(32, round_up_16(size + 16))
- ├─ pthread_once: mmap the region, top = start + 8
+ ├─ (my_malloc holds heap_lock) init_done == 0 ? mmap the region, top = start + 8
  ├─ mmap failed ? ─────────────────────────── yes ─► errno = ENOMEM, return NULL
  ├─ walk free list from head: first block with size >= bsize ?
  │     yes ─► unlink it; rest = size - bsize
@@ -186,7 +202,7 @@ free list: +8
   +72       size 128      alloc
 free list: empty
 ```
-`c` needs a 48-byte block; the 64-byte free block fits, so `c == a`. The remainder is 64 - 48 = 16, below 32, so the block is not split. `my_free(a)` merges nothing: `a` is the first block and `b` is allocated. 🚧 No lock yet.
+`c` needs a 48-byte block; the 64-byte free block fits, so `c == a`. The remainder is 64 - 48 = 16, below 32, so the block is not split. `my_free(a)` merges nothing: `a` is the first block and `b` is allocated. Each call runs under `heap_lock` (see locking).
 
 ### split
 Real `my_heap_dump(stdout)` output from `tests/test_split.c` (`make test`), E15 case: one free 224-byte block serves two `my_malloc(80)` calls (96-byte blocks each).
@@ -265,13 +281,34 @@ free list: +136
 ```
 The next block is at +8 + 96 = +104 and is free. Together 96 + 96 = 192 >= 128, so `p` takes it, then gives back 192 - 128 = 64 bytes at +8 + 128 = +136.
 
+### locking
+```
+my_realloc(p, n)
+ ├─ lock(heap_lock)                        <- the only lock in this call
+ ├─ realloc_unlocked(p, n)
+ │    └─ move path: malloc_unlocked(n), memcpy, free_unlocked(p)
+ │         (calling my_malloc here would wait forever on heap_lock:
+ │          the mutex is not recursive and this thread already holds it)
+ └─ unlock(heap_lock)
+
+malloc_unlocked: init_done == 0 ? -> init_done = 1, mmap region   (inside the lock,
+                                     so exactly one thread maps it, even if 8 race)
+```
+| **Public function** | **Calls (all under one lock)** |
+|---|---|
+| `my_malloc` | `malloc_unlocked` |
+| `my_free` | `free_unlocked` |
+| `my_realloc` | `realloc_unlocked` → `malloc_unlocked`, `free_unlocked`, `trim_block` |
+| `my_calloc` | `calloc_unlocked` → `malloc_unlocked` |
+| `my_heap_check` / `my_heap_dump` | `heap_check_unlocked` / `heap_dump_unlocked` |
+
 | Flow | Status |
 |---|---|
-| malloc: lock, init, first fit, split or extend `top`, mark, unlock | ✅ first fit, split, extend `top`; 🚧 lock |
-| free: lock, validate, mark free, coalesce, push or absorb into `top`, unlock | ✅ validate, mark free, coalesce, push or absorb into `top`; 🚧 lock |
+| malloc: lock, init, first fit, split or extend `top`, mark, unlock | ✅ `make test`, `make tsan` |
+| free: lock, validate, mark free, coalesce, push or absorb into `top`, unlock | ✅ `make test`, `make tsan` |
 | Four coalescing cases (none, previous, next, both) | ✅ `make test`: `test_coalesce` |
-| realloc: shrink, absorb next, or allocate-copy-free | ✅ `make test`: `test_realloc`; 🚧 lock |
-| Locking: public function locks once, calls `*_unlocked` helpers | 🚧 |
+| realloc: shrink, absorb next, or allocate-copy-free | ✅ `make test`: `test_realloc`; lock ✅ `make tsan`: `test_threads` |
+| Locking: public function locks once, calls `*_unlocked` helpers | ✅ `make test`, `make tsan`: `test_threads` |
 
 ## 🚀 Getting Started
 ### Prerequisites
@@ -343,12 +380,20 @@ Each `tests/test_*.c` is its own program. Every test calls `my_heap_check()` aft
 | `test_coalesce` | E16, E17, E18, E19, E20 | The four neighbour cases; the first block merging forward; a last block absorbed into `top` alone and after merging backwards; three neighbours freed in all six orders give one 192-byte block that `my_malloc(176)` reuses; 3000 seeded random malloc/free operations with byte patterns, ending with `top +8` and an empty list |
 | `test_realloc` | E21, E22, E23, E24, E25, E26 | NULL and 0 rules; shrink to the same block, with remainder 128, 32 and 16; shrink next to a free block merges the tail; grow into a free next block with remainder 64, 16 and 0; move when the next block is allocated or too small, copying `min(old, new)` bytes; `SIZE_MAX`, `SIZE_MAX - 15`, region + 1 and region size fail with `ENOMEM` and leave the old block and bytes unchanged; the last block moves |
 | `test_calloc` | E27, E28, E29 | Nine overflowing products (including ones that wrap to 0 and to 2), too-large and `SIZE_MAX / 2` requests give NULL and `ENOMEM` with the heap intact; `calloc(1024, 1024)` is not rejected; zero items or zero bytes give NULL; dirty blocks (same-size reuse, free-list links, split, coalesced, below a lowered `top`, 86 sizes in a loop) come back zero |
+| `test_threads` | E1, E30, E31, E32, E33 | 8 threads racing the first call get 8 distinct, contiguous blocks (one region); 8 × 2000 random malloc/free/realloc with byte patterns and `my_heap_check()` after every operation and after the join; allocate in one thread, free in another |
 | `test_corrupt` | E35, E13, E20 | The only test that corrupts the heap on purpose: 11 corruptions, each reported with the expected code, then repaired and checked clean; `my_heap_dump` output format |
 
 `test_free`, `test_bad_free`, `test_split`, `test_coalesce`, `test_realloc`, `test_calloc` and `test_corrupt` run each scenario in a forked child, so every scenario starts with an empty heap.
 `test_corrupt` prints one `my_heap_check:` line per corruption to stderr; those lines are expected.
 
-🚧 Planned: an 8-thread stress test with byte patterns.
+### Thread stress test and TSan
+`test_threads` runs three scenarios, each in a fresh forked child. `init` (20 rounds): 8 threads wait at a barrier, then make their first `my_malloc(16)` together; the
+8 blocks must be distinct and exactly 7 × 32 bytes apart, which fails if the region were mapped twice. `stress`: 8 threads, 64 slots each, 2000 random operations each
+(malloc, free or realloc, sizes 1 to 4000, a per-thread xorshift generator), a byte pattern per block checked before every free and after every realloc, and
+`my_heap_check()` after every operation, then once more after the join; finally the whole region (256 MiB - 32) must fit in one block again. `cross_thread_free`:
+one thread allocates 200 patterned blocks, a second thread checks and frees them.
+`make tsan` builds the same tests with `-fsanitize=thread`; it reports a data race when two threads touch the same address without ordering. It checks the locking,
+not the heap layout: the heap checker and the byte patterns are what check the blocks.
 
 ### What the sanitizers can and cannot see
 ASan and Valgrind track the system `malloc`. This allocator hands out pieces of one `mmap` region, so they treat the whole region as valid and will NOT report
@@ -393,6 +438,7 @@ thread-safe-malloc/
 ├── tests/test_coalesce.c   four merge cases, region start, absorb into top, six free orders, random run
 ├── tests/test_realloc.c    realloc NULL/0, shrink, grow in place, move, failure, last block
 ├── tests/test_calloc.c     calloc overflow, zero sizes, dirty-block reuse
+├── tests/test_threads.c    8-thread init race, random stress with byte patterns, cross-thread free
 ├── tests/test_corrupt.c    deliberate corruption caught by my_heap_check; dump format
 ├── tests/check.h           CHECK, HEAP_OK and run_isolated test helpers
 ├── bench/bench.c           placeholder; 🚧 results.md
@@ -426,6 +472,8 @@ does not match the node we came from, so the walk stops with `LIST_LINKS`. A len
 ## ⚠️ Limitations
 - ⚠️ Fixed 256 MiB region; memory is never returned to the OS
 - ⚠️ One global lock, so throughput does not scale with threads
+- ⚠️ Not fork-safe: a `fork()` while another thread holds `heap_lock` leaves the child with a locked mutex (no `pthread_atfork` handler); the tests fork only before creating threads
+- ⚠️ The stress test passing shows no failure in the interleavings that ran; it cannot prove the absence of races. TSan reports only races on paths that actually executed
 - ⚠️ Not a drop-in replacement for `malloc` and not async-signal-safe
 - ⚠️ Invalid-free detection is best effort
 - ⚠️ A split leaves at most 16 bytes of waste inside an allocated block (remainder 16 is not split)
@@ -454,3 +502,4 @@ does not match the node we came from, so the walk stops with `LIST_LINKS`. A len
 | 6 | Boundary-tag coalescing (`coalesce`), absorption into `top`, region-start case, checker rule 9 `ADJACENT_FREE`, `test_coalesce` for E16 to E20 | `make test`, `make asan`, `make tsan`, `make valgrind` (all passed) |
 | 7 | `my_realloc`: shrink with split, grow into a free next block, or move; failure keeps the old block; `test_realloc` for E21 to E26 | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0) |
 | 8 | `my_calloc`: overflow check by division, zero-size rule, always `memset`; `test_calloc` for E27 to E29 | `make test`, `make asan`, `make tsan`, `make valgrind` (all exit 0) |
+| 9 | One global mutex, public functions lock once and call `*_unlocked` helpers, region init under the lock, locked heap checker and dump; `test_threads` for E1, E30 to E33 | `make test`, `make asan`, `make tsan`, `make valgrind` (see report) |
