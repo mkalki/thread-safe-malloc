@@ -205,6 +205,12 @@ static void bad_free(const char *why) {
  * An interior pointer usually fails the header check, but only by luck:
  * payload bytes can happen to look like a valid header and footer.
  */
+/* ptr lies inside the region's address range (it may still be a bad pointer). */
+static int in_region(const void *ptr) {
+    const uint8_t *p = ptr;
+    return region_start != NULL && p >= region_start && p < region_end;
+}
+
 static size_t *checked_header(void *ptr) {
     uintptr_t p = (uintptr_t)ptr;
     if (region_start == NULL ||
@@ -224,6 +230,124 @@ static size_t *checked_header(void *ptr) {
         return NULL;
     }
     return hdr;
+}
+
+/* ---- fork safety (E45) ---- */
+
+/*
+ * fork() copies only the calling thread. If another thread held heap_lock
+ * at that moment, the child would inherit a locked mutex with no thread left
+ * to unlock it. The POSIX pthread_atfork pattern: take the lock before fork
+ * (so no thread is half-way through changing the heap), then release it in
+ * both the parent and the child, where the forking thread is the holder.
+ */
+static void fork_prepare(void) { pthread_mutex_lock(&heap_lock); }
+static void fork_parent(void) { pthread_mutex_unlock(&heap_lock); }
+static void fork_child(void) { pthread_mutex_unlock(&heap_lock); }
+
+/*
+ * Registered at program load (a gcc/clang constructor runs before main),
+ * so the handlers exist before any thread can take heap_lock. Registering
+ * on the first my_malloc instead would leave a window where a fork from
+ * another thread happens before registration. If pthread_atfork fails
+ * (ENOMEM) the allocator still works; it is just not fork-safe.
+ */
+__attribute__((constructor)) static void register_fork_handlers(void) {
+    (void)pthread_atfork(fork_prepare, fork_parent, fork_child);
+}
+
+/* ---- Direct mmap for requests the region can never hold (E3, E47) ---- */
+
+/*
+ * A request larger than MYALLOC_MAX_REGION_REQUEST gets its own mapping:
+ *
+ *   base (page aligned)     base + 8                    base + 16
+ *   +-----------------------+---------------------------+---------------- ...
+ *   | next mapped block     | header: length | 2 | 1    | payload
+ *   +-----------------------+---------------------------+---------------- ...
+ *
+ *   payload = base + 16        (16-byte aligned, because base is page aligned)
+ *   header  = payload - 8      (same rule as a region block)
+ *   length  = round_up(size + 16, page size), the whole mapping
+ * Bit 1 (MMAP_BIT) marks a mapped block. Region blocks never set it, and the
+ * region checker reports it as BAD_FLAGS there.
+ *
+ * Live mapped blocks form a singly linked list through their first word,
+ * newest first. free and realloc look a pointer up in this list instead of
+ * reading the word before it: a pointer outside the region might not be
+ * ours, and reading memory that is not mapped would crash.
+ */
+#define MMAP_BIT ((size_t)2)
+#define MMAP_HDR (2 * WSIZE) /* link word + header word */
+
+static uint8_t *mapped_head; /* base of the newest mapped block, NULL if none */
+static size_t mapped_count;  /* number of live mapped blocks (bounds the checker's walk) */
+
+static size_t page_size(void) {
+    long p = sysconf(_SC_PAGESIZE);
+    return p > 0 ? (size_t)p : 4096;
+}
+
+static uint8_t **link_of(uint8_t *base) {
+    /* The link to the next mapped block is the first word of the mapping. */
+    return (uint8_t **)base;
+}
+
+static size_t *mapped_header(uint8_t *base) {
+    return (size_t *)(base + WSIZE);
+}
+
+static size_t mapped_length(uint8_t *base) {
+    return *mapped_header(base) & ~FLAG_MASK;
+}
+
+/* Usable bytes of a mapped block: the mapping minus the 16-byte link + header. */
+static size_t mapped_capacity(uint8_t *base) {
+    return mapped_length(base) - MMAP_HDR;
+}
+
+static void *mapped_alloc(size_t size) {
+    size_t page = page_size();
+    /* size + 16 + (page - 1) must not wrap past SIZE_MAX. */
+    if (size > SIZE_MAX - MMAP_HDR - (page - 1)) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    size_t length = (size + MMAP_HDR + page - 1) & ~(page - 1); /* page size is a power of 2 */
+    void *p = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    uint8_t *base = p;
+    *link_of(base) = mapped_head;
+    *mapped_header(base) = length | MMAP_BIT | ALLOC_BIT;
+    mapped_head = base;
+    mapped_count++;
+    return base + MMAP_HDR;
+}
+
+/*
+ * Find the mapped block whose payload is ptr. Returns the address of the
+ * link that points at it (&mapped_head or the previous block's link word),
+ * so the caller can unlink it, or NULL if ptr is not a live mapped payload.
+ * Only list memory is read, never memory at ptr.
+ */
+static uint8_t **find_mapped(const void *ptr) {
+    for (uint8_t **link = &mapped_head; *link != NULL; link = link_of(*link)) {
+        if (*link + MMAP_HDR == (const uint8_t *)ptr) {
+            return link;
+        }
+    }
+    return NULL;
+}
+
+/* Unlink the block *link points at and give its pages back to the OS. */
+static void mapped_free(uint8_t **link) {
+    uint8_t *base = *link;
+    *link = *link_of(base);
+    mapped_count--;
+    munmap(base, mapped_length(base));
 }
 
 static void region_init(void) {
@@ -255,7 +379,7 @@ static void init_unlocked(void) {
     }
 }
 
-/* Round a request up to a block size. Caller guarantees size <= region size. */
+/* Round a request up to a block size. Caller guarantees size <= MAX_REGION_REQUEST. */
 static size_t request_to_block(size_t size) {
     size_t bsize = align_up(size + OVERHEAD);
     return bsize < MIN_BLOCK ? MIN_BLOCK : bsize;
@@ -280,12 +404,13 @@ static void *malloc_unlocked(size_t size) {
         return NULL;
     }
     /*
-     * Anything larger than the region can never fit. Rejecting it first also
-     * guarantees size + OVERHEAD + 15 below cannot overflow size_t.
+     * The region can never hold this: give it its own mapping (it does not
+     * need the region, so the region is not created for it). Every request
+     * below this line is <= MAX_REGION_REQUEST, so size + OVERHEAD + 15 in
+     * request_to_block cannot overflow size_t.
      */
-    if (size > MYALLOC_REGION_SIZE) {
-        errno = ENOMEM;
-        return NULL;
+    if (size > MYALLOC_MAX_REGION_REQUEST) {
+        return mapped_alloc(size);
     }
     size_t bsize = request_to_block(size);
 
@@ -322,6 +447,16 @@ void *my_malloc(size_t size) {
 
 static void free_unlocked(void *ptr) {
     if (ptr == NULL) {
+        return;
+    }
+    if (!in_region(ptr)) {
+        /* Not in the region: it must be the payload of a live mapped block. */
+        uint8_t **link = find_mapped(ptr);
+        if (link == NULL) {
+            bad_free("pointer outside the heap"); /* also a second free of a mapped block */
+            return;
+        }
+        mapped_free(link);
         return;
     }
     size_t *hdr = checked_header(ptr);
@@ -375,6 +510,32 @@ static void *realloc_move(size_t *hdr, size_t size) {
     return fresh;
 }
 
+/*
+ * realloc of a mapped block. If the request is still too big for the region
+ * and fits in the mapping (the page rounding leaves some slack), keep it.
+ * Otherwise move: new block (mapped or region), copy min(capacity, size)
+ * bytes, free the old mapping.
+ */
+static void *realloc_mapped(uint8_t **link, size_t size) {
+    uint8_t *base = *link;
+    void *old = base + MMAP_HDR;
+    size_t capacity = mapped_capacity(base);
+    if (size > MYALLOC_MAX_REGION_REQUEST && size <= capacity) {
+        return old;
+    }
+    void *fresh = malloc_unlocked(size);
+    if (fresh == NULL) {
+        return NULL; /* errno set by malloc; the old block is untouched */
+    }
+    memcpy(fresh, old, capacity < size ? capacity : size);
+    /*
+     * Look the old block up again: if fresh is a new mapping it was pushed
+     * at the list head, so `link` may no longer point at the old block.
+     */
+    mapped_free(find_mapped(old));
+    return fresh;
+}
+
 static void *realloc_unlocked(void *ptr, size_t size) {
     if (ptr == NULL) {
         return malloc_unlocked(size); /* also covers realloc(NULL, 0) -> NULL */
@@ -383,9 +544,14 @@ static void *realloc_unlocked(void *ptr, size_t size) {
         free_unlocked(ptr);
         return NULL;
     }
-    if (size > MYALLOC_REGION_SIZE) { /* keeps the size arithmetic below safe */
-        errno = ENOMEM;
-        return NULL;
+    if (!in_region(ptr)) {
+        uint8_t **link = find_mapped(ptr);
+        if (link == NULL) {
+            bad_free("pointer outside the heap");
+            errno = EINVAL;
+            return NULL;
+        }
+        return realloc_mapped(link, size);
     }
     size_t *hdr = checked_header(ptr);
     if (hdr == NULL || !is_allocated(hdr)) {
@@ -394,6 +560,11 @@ static void *realloc_unlocked(void *ptr, size_t size) {
         }
         errno = EINVAL;
         return NULL;
+    }
+    if (size > MYALLOC_MAX_REGION_REQUEST) {
+        /* Too big for the region: move to a mapping. This check also keeps
+         * request_to_block below free of overflow. */
+        return realloc_move(hdr, size);
     }
     size_t bsize = request_to_block(size);
     size_t total = block_size(hdr);
@@ -431,7 +602,7 @@ void *my_realloc(void *ptr, size_t size) {
  *   2. Overflow: nmemb * size wraps past SIZE_MAX exactly when
  *      size > SIZE_MAX / nmemb (integer division, nmemb != 0). Checking by
  *      division never multiplies, so the check itself cannot overflow.
- *   3. malloc the product (it rejects sizes above the region with ENOMEM).
+ *   3. malloc the product (above MAX_REGION_REQUEST it becomes a fresh mapping).
  *   4. memset exactly `total` bytes to 0, always. A block from the free list
  *      holds old user data and the free-list links. Memory taken from top
  *      may also be dirty, because top moves back down when a block is freed
@@ -450,7 +621,14 @@ static void *calloc_unlocked(size_t nmemb, size_t size) {
     if (p == NULL) {
         return NULL; /* errno set by malloc_unlocked */
     }
-    memset(p, 0, total);
+    /*
+     * A mapped block is a new anonymous mapping, and the kernel hands those
+     * out zero-filled, so memset would only touch every page for nothing.
+     * Region memory may be dirty (see step 4) and is always cleared.
+     */
+    if (total <= MYALLOC_MAX_REGION_REQUEST) {
+        memset(p, 0, total);
+    }
     return p;
 }
 
@@ -543,7 +721,7 @@ static int check_list_node(size_t *hdr) {
     return MYALLOC_HEAP_OK;
 }
 
-static int heap_check_unlocked(void) {
+static int region_check_unlocked(void) {
     if (region_start == NULL) {
         /* Nothing mapped: either no call yet, or mmap failed. */
         return free_head == NULL ? MYALLOC_HEAP_OK
@@ -553,6 +731,7 @@ static int heap_check_unlocked(void) {
     /* 1. Walk every block from the first header to top. */
     size_t free_blocks = 0;
     int prev_was_free = 0;
+    size_t *last = NULL; /* header of the last block, the one that ends at top */
     size_t *hdr = first_header();
     while ((uint8_t *)hdr < top) {
         int rc = check_block(hdr);
@@ -566,8 +745,17 @@ static int heap_check_unlocked(void) {
             free_blocks++;
         }
         prev_was_free = !is_allocated(hdr);
+        last = hdr;
         /* Next header = this header + this block's size. */
         hdr = (size_t *)((uint8_t *)hdr + block_size(hdr));
+    }
+    /*
+     * 1b. release_block lowers top over a free block that ends at top (E18),
+     * so the last block must be allocated. A free one there means top was
+     * not moved down and the space cannot be reused for a larger request.
+     */
+    if (last != NULL && !is_allocated(last)) {
+        return heap_fail(MYALLOC_HEAP_FREE_AT_TOP, "free block next to top", last);
     }
 
     /*
@@ -597,6 +785,42 @@ static int heap_check_unlocked(void) {
         return heap_fail(MYALLOC_HEAP_FREE_COUNT, "free block missing from the free list", region_start);
     }
     return MYALLOC_HEAP_OK;
+}
+
+/*
+ * Rule 11: every mapped block on the list is page aligned, its header has
+ * exactly the mapped and allocated bits, its length is a whole number of
+ * pages, and it is bigger than any region block could be. The walk stops
+ * after mapped_count + 1 nodes, so a cycle cannot loop forever, and the
+ * list length must equal mapped_count. Limitation: the link words are
+ * trusted; a garbage link would be read before it can be checked.
+ * (heap_fail prints an offset from the region start; for a mapped block that
+ * is just a distance between two addresses.)
+ */
+static int mapped_check_unlocked(void) {
+    size_t page = page_size();
+    size_t seen = 0;
+    for (uint8_t *base = mapped_head; base != NULL; base = *link_of(base)) {
+        if (seen == mapped_count) {
+            return heap_fail(MYALLOC_HEAP_MAPPED, "mapped list longer than the mapped count", base);
+        }
+        size_t word = *mapped_header(base);
+        size_t length = word & ~FLAG_MASK;
+        if (((uintptr_t)base & (page - 1)) != 0 || (word & FLAG_MASK) != (MMAP_BIT | ALLOC_BIT) ||
+            length % page != 0 || length < MYALLOC_MAX_REGION_REQUEST + 1 + MMAP_HDR) {
+            return heap_fail(MYALLOC_HEAP_MAPPED, "bad mapped block header", base);
+        }
+        seen++;
+    }
+    if (seen != mapped_count) {
+        return heap_fail(MYALLOC_HEAP_MAPPED, "mapped list shorter than the mapped count", mapped_head);
+    }
+    return MYALLOC_HEAP_OK;
+}
+
+static int heap_check_unlocked(void) {
+    int rc = region_check_unlocked();
+    return rc != MYALLOC_HEAP_OK ? rc : mapped_check_unlocked();
 }
 
 /* Takes the lock, so it is safe while other threads run (E33). */
@@ -663,8 +887,22 @@ static void heap_dump_unlocked(FILE *out) {
     fputc('\n', out);
 }
 
+/* One line listing mapped blocks, newest first; printed only if there are any. */
+static void mapped_dump_unlocked(FILE *out) {
+    if (mapped_head == NULL) {
+        return;
+    }
+    fprintf(out, "mapped:");
+    size_t limit = mapped_count + 1; /* bounded, like the checker */
+    for (uint8_t *base = mapped_head; base != NULL && limit > 0; base = *link_of(base), limit--) {
+        fprintf(out, " %p size %zu", (void *)(base + MMAP_HDR), mapped_length(base));
+    }
+    fputc('\n', out);
+}
+
 void my_heap_dump(FILE *out) {
     pthread_mutex_lock(&heap_lock);
     heap_dump_unlocked(out);
+    mapped_dump_unlocked(out);
     pthread_mutex_unlock(&heap_lock);
 }

@@ -8,20 +8,30 @@
  *
  * On a fresh region the first header sits 8 bytes in, leaving
  * REGION - 8 bytes. The largest 16-multiple block that fits is REGION - 16,
- * whose payload (minus 8B header and 8B footer) is REGION - 32.
+ * whose payload (minus 8B header and 8B footer) is REGION - 32
+ * (MYALLOC_MAX_REGION_REQUEST). Larger requests get their own mmap (E47),
+ * so they succeed without touching the region; tests/test_large.c covers them.
  */
-#define MAX_PAYLOAD (MYALLOC_REGION_SIZE - 32)
+#define MAX_PAYLOAD MYALLOC_MAX_REGION_REQUEST
+
+/* A request too big for the region must succeed as its own mapping and be freeable. */
+static int big_request_is_mapped(size_t size) {
+    unsigned char *p = my_malloc(size);
+    HEAP_OK();
+    CHECK(p != NULL, "my_malloc(%zu) above the region limit must succeed (direct mmap)", size);
+    CHECK(((uintptr_t)p % 16) == 0, "mapped block not 16-aligned");
+    size_t hdr = *(size_t *)(p - 8); /* header = payload - 8; mapped = bits 1 and 0 set */
+    CHECK((hdr & 15) == 3, "my_malloc(%zu) must be a mapped block, header 0x%zx", size, hdr);
+    p[0] = 1;
+    p[size - 1] = 2;
+    my_free(p);
+    HEAP_OK();
+    return 0;
+}
 
 int main(void) {
-    errno = 0;
-    CHECK(my_malloc(MYALLOC_REGION_SIZE) == NULL && errno == ENOMEM,
-          "a request of the whole region must fail with ENOMEM");
-    HEAP_OK();
-
-    errno = 0;
-    CHECK(my_malloc(MAX_PAYLOAD + 1) == NULL && errno == ENOMEM,
-          "one byte over the largest payload must fail with ENOMEM");
-    HEAP_OK();
+    if (big_request_is_mapped(MYALLOC_REGION_SIZE)) return 1;  /* the whole region */
+    if (big_request_is_mapped(MAX_PAYLOAD + 1)) return 1;      /* one byte over the largest payload */
 
     void *p = my_malloc(MAX_PAYLOAD);
     HEAP_OK();

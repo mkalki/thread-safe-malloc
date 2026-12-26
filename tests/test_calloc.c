@@ -57,11 +57,16 @@ static int test_overflow(void) {
         CHECK(p == NULL, "case %zu: calloc(%zu, %zu) must return NULL", i, cases[i].n, cases[i].s);
         CHECK(errno == ENOMEM, "case %zu: errno must be ENOMEM, got %d", i, errno);
     }
-    /* No overflow, but bigger than the region: malloc's own ENOMEM path. */
-    errno = 0;
-    CHECK(my_calloc(1, MYALLOC_REGION_SIZE + 1) == NULL && errno == ENOMEM, "too large must be ENOMEM");
+    /* No overflow, too big for any mapping: mmap's ENOMEM is passed on. */
     errno = 0;
     CHECK(my_calloc(SIZE_MAX / 2, 1) == NULL && errno == ENOMEM, "SIZE_MAX / 2 must be ENOMEM");
+    HEAP_OK();
+    /* No overflow, bigger than the region: a mapped block (E47), and zero. */
+    unsigned char *big = my_calloc(1, MYALLOC_REGION_SIZE + 1);
+    HEAP_OK();
+    CHECK(big != NULL, "calloc(1, REGION + 1) must succeed as a mapped block");
+    CHECK(big[0] == 0 && big[MYALLOC_REGION_SIZE] == 0, "mapped calloc memory must be zero");
+    my_free(big);
     HEAP_OK();
     my_free(keep);
     HEAP_OK();

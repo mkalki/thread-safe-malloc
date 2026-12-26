@@ -3,7 +3,7 @@
 ## Initialization and errors
 - E1: First call from several threads at once: the region is mapped exactly once.
 - E2: `mmap` failure: return NULL with `errno = ENOMEM`, no crash.
-- E3: Request larger than the region, and `SIZE_MAX`, `SIZE_MAX - 15`, `SIZE_MAX - 16`: NULL with `ENOMEM`, no overflow in the size arithmetic.
+- E3: Request larger than the largest region block (`MYALLOC_MAX_REGION_REQUEST` = region - 32): served by its own `mmap` (E47). `SIZE_MAX`, `SIZE_MAX - 15`, `SIZE_MAX - 16` and other sizes no mapping can hold: NULL with `ENOMEM`, no overflow in the size arithmetic. (Changed 2026-12-26: before, any request larger than the region failed with `ENOMEM`.)
 - E4: `my_malloc(0)` returns NULL.
 - E5: Region exhausted, then memory freed, then allocation succeeds again.
 
@@ -65,3 +65,12 @@
 - E42: Timing uses CUDA events and synchronizes before reading them; results are the median of N runs.
 - E43: Buffer size larger than device memory or pinned allocation failure: report and skip that size.
 - E44: All CUDA calls are error-checked through one macro.
+
+## Process
+- E45: `fork()` while another thread holds `heap_lock`: the child must not inherit a locked mutex. `pthread_atfork` handlers take the lock before fork and release it in parent and child. Test: `tests/test_fork.c` (100 forks while a worker thread allocates; each child allocates, frees and checks the heap under a 2 s `alarm`).
+
+## Large requests
+- E47: A request above `MYALLOC_MAX_REGION_REQUEST` gets its own anonymous mapping (16-byte header, payload 16-byte aligned) and `munmap` on free; it never creates or uses the region. A request that fits the region but finds it full still fails with `ENOMEM` (E5). `realloc` moves blocks between region and mapping in both directions and keeps a mapped block in place if the new size is still too big for the region and fits the mapping. `calloc` of a mapped block skips `memset` (anonymous pages are zero). Interior pointers and double frees of mapped blocks are ignored without reading the pointer: free looks it up in the list of live mappings. Checker rule 11 (`MYALLOC_HEAP_MAPPED`) checks each mapped header and the list length. Tests: `tests/test_large.c`, `mapped_header` in `tests/test_corrupt.c`, the large-request case in `tests/test_mmap_fail.c`.
+
+## Heap checker
+- E46: A free block that ends at `top` must have been absorbed into `top` (E18). `my_heap_check` returns `MYALLOC_HEAP_FREE_AT_TOP` (10) if the last block is free. Test: `free_at_top` in `tests/test_corrupt.c`, where every other invariant still holds.

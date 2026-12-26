@@ -9,7 +9,28 @@ Why `mmap` instead of `sbrk`:
   assumes it owns contiguous growth. glibc tolerates foreign `sbrk` calls, but our layout should not depend on that.
 - `mmap` gives a private region disjoint from glibc's heap, so `my_malloc` and the C library's own `malloc` can be used in the same program
   (the benchmark does exactly that).
-- Trade-off: fixed size (a request beyond the region fails) instead of a growable heap.
+- Trade-off: fixed size instead of a growable heap. A request the region can hold but cannot fit right now fails with `ENOMEM`.
+
+## Large requests: their own mapping
+A request above `MYALLOC_MAX_REGION_REQUEST` (region - 32, the largest payload a fresh region holds) can never come from the region, so it
+gets its own anonymous mapping and `munmap` on free (E47). glibc does the same above its `M_MMAP_THRESHOLD` (128 KiB by default); here
+the limit is the region size instead, so every request the region can hold still goes through the region code.
+```
+base (page aligned)  base + 8                   base + 16 = payload (16-byte aligned)
+[ next mapped block ][ length | 2 (mapped) | 1 ][ payload ...                    ]
+```
+- `header = payload - 8`, the same rule as a region block; bit 1 marks a mapped block, and region blocks never set it.
+- Live mapped blocks form a singly linked list (newest first) through the first word. `free` and `realloc` look a pointer outside the
+  region up in this list, so they never read memory that may not be mapped. Lookup is O(number of mappings), which is small because
+  each one is larger than 256 MiB.
+- `realloc` moves between region and mapping in both directions, and keeps a mapped block in place if the new size is still too big for
+  the region and fits the mapping. `calloc` skips `memset` for a mapped block: new anonymous pages are zero.
+- Checker rule 11 checks each mapped header (flags, page-multiple length, larger than any region block) and that the list length equals
+  the live count. Rule 10 checks that the last region block is not free (it would have been absorbed into `top`).
+
+## fork
+`pthread_atfork(lock, unlock, unlock)`, registered by a constructor at load: the lock is held across `fork()`, so the child never inherits
+a mutex locked by a thread that does not exist there (E45).
 - It does NOT help sanitizers see inside the region. They treat the region as one big valid mapping (see SKILLS.md).
 
 ## Alignment: why 16 bytes

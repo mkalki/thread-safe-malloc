@@ -239,13 +239,19 @@ static int test_move_copies_old_size(void) {
     return 0;
 }
 
-/* E25: failure returns NULL, sets ENOMEM, and leaves the old block valid and unchanged. */
+/*
+ * E25: failure returns NULL, sets ENOMEM, and leaves the old block valid and unchanged.
+ * SIZE_MAX and SIZE_MAX - 15 fail the overflow check before any mmap;
+ * SIZE_MAX / 2 + 1 passes it and fails in mmap itself (no 8 EiB mapping).
+ * Sizes just above the region (REGION, REGION + 1) are no longer failures:
+ * they move to a mapping (E47, tests/test_large.c).
+ */
 static int test_failure_keeps_block(void) {
     unsigned char *p = my_malloc(80);
     unsigned char *guard = my_malloc(16);
     HEAP_OK();
     fill(p, 80, 33);
-    size_t sizes[] = {SIZE_MAX, SIZE_MAX - 15, MYALLOC_REGION_SIZE + 1, MYALLOC_REGION_SIZE};
+    size_t sizes[] = {SIZE_MAX, SIZE_MAX - 15, SIZE_MAX / 2 + 1};
     for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
         errno = 0;
         void *r = my_realloc(p, sizes[i]);

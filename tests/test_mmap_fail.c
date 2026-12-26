@@ -16,7 +16,8 @@
  * needs extra memory.
  */
 
-enum { OK = 0, NO_STATM = 10, NO_LIMIT, GOT_PTR, NOT_ENOMEM, GOT_PTR_AGAIN, NOT_ENOMEM_AGAIN, HEAP_BAD };
+enum { OK = 0, NO_STATM = 10, NO_LIMIT, GOT_PTR, NOT_ENOMEM, GOT_PTR_AGAIN, NOT_ENOMEM_AGAIN, HEAP_BAD,
+       GOT_BIG, BIG_NOT_ENOMEM };
 
 static int child(void) {
     unsigned long vm_pages = 0;
@@ -52,6 +53,17 @@ static int child(void) {
     }
     if (errno != ENOMEM) {
         return NOT_ENOMEM_AGAIN;
+    }
+    if (my_heap_check() != 0) {
+        return HEAP_BAD;
+    }
+    /* E47: the direct-mmap path for a large request fails the same way. */
+    errno = 0;
+    if (my_malloc(MYALLOC_MAX_REGION_REQUEST + 1) != NULL) {
+        return GOT_BIG;
+    }
+    if (errno != ENOMEM) {
+        return BIG_NOT_ENOMEM;
     }
     if (my_heap_check() != 0) {
         return HEAP_BAD;

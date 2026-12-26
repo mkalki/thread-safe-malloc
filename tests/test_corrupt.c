@@ -150,6 +150,49 @@ static int adjacent_free(void) {
     return 0;
 }
 
+static int free_at_top(void) {
+    /* A free block that ends at top must have been absorbed into top (E18).
+     * Build a heap where that is the ONLY broken rule: free a (a stays on
+     * the list, because b keeps it off top), then mark c (the last block)
+     * free by hand and link it after a, so the list a -> c holds every free
+     * block, links are symmetric and no two free blocks touch. */
+    if (setup()) return 1;
+    my_free(a);
+    HEAP_OK();
+    size_t *h = hdr_of(c), *f = ftr_of(c);
+    size_t saved_h = *h;
+    void *saved_next_c = *next_of(c), *saved_prev_c = *prev_of(c), *saved_next_a = *next_of(a);
+    *h &= ~(size_t)1;
+    *f &= ~(size_t)1;
+    *next_of(c) = NULL;          /* c is the tail */
+    *prev_of(c) = hdr_of(a);     /* links hold headers: header = payload - 8 */
+    *next_of(a) = hdr_of(c);
+    int rc = my_heap_check();
+    *next_of(a) = saved_next_a;
+    *prev_of(c) = saved_prev_c;
+    *next_of(c) = saved_next_c;
+    *h = saved_h;
+    *f = saved_h;
+    CHECK(rc == MYALLOC_HEAP_FREE_AT_TOP, "expected FREE_AT_TOP, got %d", rc);
+    HEAP_OK();
+    return 0;
+}
+
+static int mapped_header(void) {
+    /* A mapped block (E47) whose header loses its mapped bit, then whose
+     * length stops being a whole number of pages. Restored before the free,
+     * because my_free trusts the length when it calls munmap. */
+    unsigned char *m = my_malloc(MYALLOC_MAX_REGION_REQUEST + 1);
+    HEAP_OK();
+    CHECK(m != NULL, "mapped allocation");
+    size_t *h = hdr_of(m); /* header = payload - 8, also for mapped blocks */
+    if (expect_code(h, *h & ~(size_t)2, MYALLOC_HEAP_MAPPED)) return 1;
+    if (expect_code(h, *h + 16, MYALLOC_HEAP_MAPPED)) return 1;
+    my_free(m);
+    HEAP_OK();
+    return 0;
+}
+
 static int list_cycle(void) {
     /* Free a then c: list c -> a. Point a.next back at c: a cycle.
      * Guard block after c: same reason as in list_links. */
@@ -199,6 +242,8 @@ int main(void) {
     failed |= run_isolated("list_cycle", list_cycle);
     failed |= run_isolated("free_count", free_count);
     failed |= run_isolated("adjacent_free", adjacent_free);
+    failed |= run_isolated("free_at_top", free_at_top);
+    failed |= run_isolated("mapped_header", mapped_header);
     failed |= run_isolated("dump_format", dump_format);
     if (failed) {
         return 1;
