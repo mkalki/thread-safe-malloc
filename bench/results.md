@@ -70,7 +70,8 @@ counter around the lock.
 
 Limits of this result: one machine (8 logical CPUs; checked later with `lscpu`: 4 physical cores with 2 hardware threads each), one workload (small blocks, random frees, no
 cross-thread frees), one execution of the whole benchmark, run under WSL2. The 1-thread gap (0.71) also includes the cost of my_malloc's first-fit
-free-list search, which this benchmark does not separate from lock cost.
+free-list search, which this benchmark does not separate from lock cost. (Separated later by instruction counts; see "Instruction
+profile at 1 thread" below: the uncontended lock dominates, `find_fit` is 4.2% of allocator instructions.)
 
 ## Checks printed by the run
 
@@ -133,7 +134,8 @@ What it does NOT show:
   at about 3.56 / 0.61 = 5.8 Mops/s, about 4.6 times slower than one thread alone. The cause of that remaining slowdown was not measured. Cache-line
   transfers of the lock and heap metadata between cores are a likely candidate, and checking it needs hardware counters (`perf stat`).
 - The 1-thread gap to glibc (0.71 in the table) has no lock contention at all (0 contended calls), so it comes from the uncontended path
-  and the first-fit search, not from waiting.
+  and the first-fit search, not from waiting. (The instruction profile below splits these: the uncontended lock/unlock pair is 39.8% of
+  allocator instructions, `find_fit` 4.2%.)
 - `clock_gettime` measures the time until the thread holds the lock again, which includes the kernel waking it up, not only the time the
   holder kept the lock.
 - One execution on one WSL2 VM.
@@ -182,6 +184,91 @@ What it does NOT show:
   acquisitions got the lock without sleeping in the kernel; this was not measured directly.
 - strace `-c` does not name the error code in its `errors` column, so which error the futex calls returned was not checked.
 - One execution per row, under strace's slowdown.
+
+## Instruction profile at 1 thread (`make bench-callgrind`)
+**Question:** at 1 thread `my_malloc` reaches 0.71x glibc with zero lock contention. Is the first-fit search (`find_fit`) the cause?
+
+**Method:** `valgrind --tool=callgrind` (valgrind 3.22.0) on `./build/bench_g <alloc> 1`. That is the same `-O2` build as `make bench` plus
+`-g`, so the code is optimised and inlined exactly as in the benchmark. Each process runs the normal single mode: 1 warm-up run and
+5 timed runs, 6 x 500000 operations plus the final frees. Callgrind counts executed instructions (Ir). It does not measure time,
+cycles or cache misses, and the throughput it prints under valgrind is meaningless. Measured Sat Dec 26 2026 on the same WSL2 machine,
+on the working tree after the fork handler, checker rules 10 and 11 and direct mmap for large requests (E47) were added (based on
+commit `4beb226`).
+
+Raw output from `callgrind_annotate --threshold=100`, top entries, copied unchanged:
+```
+my_malloc 1 thread
+644,680,319 (100.0%)  PROGRAM TOTALS
+151,377,702 (23.48%)  bench/bench.c:worker [/mnt/c/thread-safe-malloc/build/bench_g]
+108,112,232 (16.77%)  ./nptl/./nptl/pthread_mutex_lock.c:pthread_mutex_lock@@GLIBC_2.2.5 [/usr/lib/x86_64-linux-gnu/libc.so.6]
+ 92,582,451 (14.36%)  src/myalloc.c:malloc_unlocked [/mnt/c/thread-safe-malloc/build/bench_g]
+ 78,081,093 (12.11%)  ./nptl/./nptl/pthread_mutex_unlock.c:pthread_mutex_unlock@@GLIBC_2.2.5 [/usr/lib/x86_64-linux-gnu/libc.so.6]
+ 59,684,496 ( 9.26%)  src/myalloc.c:release_block [/mnt/c/thread-safe-malloc/build/bench_g]
+ 34,535,742 ( 5.36%)  src/myalloc.c:checked_header [/mnt/c/thread-safe-malloc/build/bench_g]
+ 33,034,188 ( 5.12%)  src/myalloc.c:free_unlocked [/mnt/c/thread-safe-malloc/build/bench_g]
+ 27,027,972 ( 4.19%)  src/myalloc.c:my_malloc [/mnt/c/thread-safe-malloc/build/bench_g]
+ 25,526,418 ( 3.96%)  bench/bench.c:release_slot.isra.0 [/mnt/c/thread-safe-malloc/build/bench_g]
+ 22,523,310 ( 3.49%)  src/myalloc.c:my_free [/mnt/c/thread-safe-malloc/build/bench_g]
+  6,006,218 ( 0.93%)  ???:0x000000000010a3d0 [???]
+  6,006,218 ( 0.93%)  ???:0x000000000010a490 [???]
+
+glibc 1 thread
+452,499,081 (100.0%)  PROGRAM TOTALS
+151,377,702 (33.45%)  bench/bench.c:worker [/mnt/c/thread-safe-malloc/build/bench_g]
+ 85,846,179 (18.97%)  ./malloc/./malloc/malloc.c:_int_free [/usr/lib/x86_64-linux-gnu/libc.so.6]
+ 69,253,048 (15.30%)  ./malloc/./malloc/malloc.c:malloc [/usr/lib/x86_64-linux-gnu/libc.so.6]
+ 42,044,052 ( 9.29%)  ./malloc/./malloc/malloc.c:free [/usr/lib/x86_64-linux-gnu/libc.so.6]
+ 39,013,547 ( 8.62%)  ./malloc/./malloc/malloc.c:_int_malloc [/usr/lib/x86_64-linux-gnu/libc.so.6]
+ 25,526,418 ( 5.64%)  bench/bench.c:release_slot.isra.0 [/mnt/c/thread-safe-malloc/build/bench_g]
+ 16,517,160 ( 3.65%)  ./malloc/./malloc/arena.c:free
+  9,850,845 ( 2.18%)  ./malloc/./malloc/malloc.c:malloc_consolidate [/usr/lib/x86_64-linux-gnu/libc.so.6]
+  5,291,212 ( 1.17%)  ./malloc/./malloc/malloc.c:_int_free_merge_chunk [/usr/lib/x86_64-linux-gnu/libc.so.6]
+  4,056,321 ( 0.90%)  ./malloc/./malloc/malloc.c:unlink_chunk.isra.0 [/usr/lib/x86_64-linux-gnu/libc.so.6]
+  1,938,720 ( 0.43%)  ./malloc/./malloc/malloc.c:_int_free_maybe_consolidate [/usr/lib/x86_64-linux-gnu/libc.so.6]
+  1,439,826 ( 0.32%)  ./malloc/./malloc/arena.c:malloc
+
+find_fit, per source line (callgrind_annotate --auto=yes, my_malloc run)
+11,932,314 ( 1.85%)      for (size_t *hdr = free_head; hdr != NULL; hdr = *next_link(hdr)) {
+ 7,946,472 ( 1.23%)          if (block_size(hdr) >= bsize) {
+```
+
+| | my_malloc run | glibc run |
+|---|---|---|
+| Whole program | 644,680,319 | 452,499,081 |
+| Benchmark's own code (`worker` + `release_slot`, identical in both runs) | 176,904,120 | 176,904,120 |
+| Everything else (allocator, plus about 0.1 M of program startup) | 467,776,199 | 275,594,961 |
+| of which `pthread_mutex_lock` + `pthread_mutex_unlock` | 186,193,325 (39.8%) | 567 (from thread start and join) |
+| of which the two `find_fit` loop lines | 19,878,786 (4.2%) | - |
+| allocator code itself (`src/myalloc.c` functions, or glibc `malloc.c`/`arena.c` entries above) | 269,388,159 | 275,410,066 |
+
+What this shows (measured, in instructions):
+- **`find_fit` is not the cause.** The free-list walk is 19.9 M instructions, 3.1% of the program and 4.2% of the allocator. That is about
+  13 instructions per `my_malloc` call (1,501,554 calls, counted in a separate `-fno-inline` callgrind run), so the walk is short in this
+  workload: freed blocks of similar sizes are pushed at the head and found again quickly.
+- **The uncontended lock is the largest single cost.** `pthread_mutex_lock` and `pthread_mutex_unlock` ran 186.2 M instructions, 36 and
+  26 per call over 3,003,109 calls, plus 12.0 M in the two `???` entries, which are most likely their PLT stubs (6,006,218 = 2 x 3,003,109).
+  Lock plus stubs (198.2 M) is more than the whole gap to glibc (467.8 M - 275.6 M = 192.2 M).
+- **Without the lock, `myalloc.c` runs fewer instructions than glibc's malloc code**: 269.4 M vs 275.4 M.
+- The glibc run spends 567 instructions in `pthread_mutex_lock`/`unlock`, all from the benchmark's thread start and join. glibc's
+  allocator uses its own internal locking and a per-thread cache (tcache), which callgrind does not list as `pthread_mutex_*`.
+  So this profile does not show whether glibc took a lock. It shows only that glibc's whole malloc/free path cost fewer instructions.
+
+Cost of the large-request change (E47), measured by the same profile run before it (same day, whole program 622,155,007):
+- Lock, `find_fit`, `release_block`, `my_malloc` and `my_free` counts are identical. The free path grew: before, `checked_header` was
+  inlined into `free_unlocked` (46,548,174 together); now `free_unlocked` (33,034,188) first tests whether the pointer is in the region,
+  then calls `checked_header` (34,535,742). That is 21,021,756 more, 14.0 per `my_free` call, for the `in_region` test and a call that
+  is no longer inlined. `malloc_unlocked` grew by 1,501,554, 1 per call (91,080,897 to 92,582,451). Together: 22,523,310 more
+  instructions in `myalloc.c` (246,864,849 to 269,388,159).
+- Before the change the lock pair was 41.8% of the allocator's 445.3 M, and `find_fit` 4.5%.
+- The throughput table at the top was measured before both changes and was not re-run.
+
+What it does NOT show:
+- **Time.** Instruction counts are not cycles. The lock's atomic compare-and-swap usually costs more cycles than an average instruction,
+  and cache misses are not counted at all (no `--cache-sim`). The ratio of instructions (467.8 / 275.6 = 1.70) is not the measured time
+  ratio (1 / 0.71 = 1.41, measured on the older code).
+- Other workloads. With many different sizes the free list would be longer and `find_fit` would cost more.
+- One profile per allocator and code version. Callgrind is deterministic for one thread: the run before the fork handler and checker
+  rule 10 were added gave the same count for every allocator function (whole program 622,151,757, 3,250 fewer, all at startup).
 
 ## perf stat (one attempt)
 `perf` is not built for the WSL2 kernel: the `/usr/bin/perf` wrapper printed `WARNING: perf not found for kernel 6.18.33.2-microsoft` and

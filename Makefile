@@ -15,7 +15,7 @@ LIB_SRC    := src/myalloc.c
 TEST_SRCS  := $(wildcard tests/test_*.c)
 TEST_NAMES := $(basename $(notdir $(TEST_SRCS)))
 
-.PHONY: all test asan tsan valgrind bench bench-strace bench-lockstat cuda opencl opencl-build plot clean
+.PHONY: all test asan tsan valgrind bench bench-strace bench-lockstat bench-callgrind cuda opencl opencl-build plot clean
 
 all: $(BUILD)/myalloc.o
 
@@ -78,6 +78,15 @@ bench-lockstat: | $(BUILD)
 		-Wl,--wrap=pthread_mutex_lock -o $(BUILD)/bench_lockstat
 	@set -e; for n in 1 2 4 8; do ./$(BUILD)/bench_lockstat my_malloc $$n; done
 
+# Instruction profile of one allocator at 1 thread (needs valgrind). Same -O2
+# build as `make bench` plus -g. Counts instructions (Ir), not time.
+bench-callgrind: | $(BUILD)
+	$(CC) $(CFLAGS) $(BENCH_OPT) -g bench/bench.c $(LIB_SRC) -o $(BUILD)/bench_g
+	@set -e; for a in my_malloc glibc; do \
+		valgrind --tool=callgrind --callgrind-out-file=$(BUILD)/callgrind_$$a.out ./$(BUILD)/bench_g $$a 1; \
+		callgrind_annotate --threshold=100 $(BUILD)/callgrind_$$a.out > $(BUILD)/callgrind_$$a.txt; \
+	done
+	callgrind_annotate --auto=yes $(BUILD)/callgrind_my_malloc.out src/myalloc.c > $(BUILD)/callgrind_my_malloc_lines.txt
 # Needs nvcc and an NVIDIA GPU. Never part of CI.
 cuda: | $(BUILD)
 	@command -v $(NVCC) >/dev/null 2>&1 || { echo "make cuda: $(NVCC) not found (needs the CUDA toolkit)"; exit 1; }
