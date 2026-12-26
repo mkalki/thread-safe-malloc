@@ -15,7 +15,7 @@ LIB_SRC    := src/myalloc.c
 TEST_SRCS  := $(wildcard tests/test_*.c)
 TEST_NAMES := $(basename $(notdir $(TEST_SRCS)))
 
-.PHONY: all test asan tsan valgrind bench cuda clean
+.PHONY: all test asan tsan valgrind bench bench-strace bench-lockstat cuda clean
 
 all: $(BUILD)/myalloc.o
 
@@ -61,6 +61,22 @@ valgrind:
 bench: | $(BUILD)
 	$(CC) $(CFLAGS) $(BENCH_OPT) bench/bench.c $(LIB_SRC) -o $(BUILD)/bench
 	./$(BUILD)/bench
+
+# Syscall counts per allocator and thread count (needs strace). Counts only:
+# strace slows every system call, so its throughput is not used.
+bench-strace: | $(BUILD)
+	@command -v strace >/dev/null 2>&1 || { echo "make bench-strace: strace not found"; exit 1; }
+	$(CC) $(CFLAGS) $(BENCH_OPT) bench/bench.c $(LIB_SRC) -o $(BUILD)/bench
+	@set -e; for a in glibc my_malloc; do for n in 1 2 4 8; do \
+		strace -f -c -o $(BUILD)/strace_$${a}_$$n.txt ./$(BUILD)/bench $$a $$n; \
+	done; done
+
+# Benchmark-only build with the lock-wait counter (bench/lockstat.c, linked
+# with --wrap). The allocator source and `make bench` are unchanged.
+bench-lockstat: | $(BUILD)
+	$(CC) $(CFLAGS) $(BENCH_OPT) bench/bench.c bench/lockstat.c $(LIB_SRC) \
+		-Wl,--wrap=pthread_mutex_lock -o $(BUILD)/bench_lockstat
+	@set -e; for n in 1 2 4 8; do ./$(BUILD)/bench_lockstat my_malloc $$n; done
 
 # Needs nvcc and an NVIDIA GPU. Never part of CI.
 cuda: | $(BUILD)
