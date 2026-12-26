@@ -22,6 +22,7 @@ The design is deliberately simple. It uses one region, one list and one lock, so
   * One global `pthread_mutex_t`. Each public function locks once and calls an `*_unlocked` helper.
   * `my_heap_check()` checks 9 numbered invariants. `my_heap_dump()` prints every block and the free list.
   * A CUDA program compares host-to-device and device-to-host bandwidth from `malloc`, `my_malloc`, `my_malloc` + `cudaHostRegister`, and pinned memory.
+  * An OpenCL 1.2 program measures the same kinds, with `CL_MEM_ALLOC_HOST_PTR` for pinned and `CL_MEM_USE_HOST_PTR` for the registered case. So far it has run on a different GPU than the CUDA program.
 
 Design details: [ARCHITECTURE.md](ARCHITECTURE.md). Decisions and rejected alternatives: [DESIGN.md](DESIGN.md).
 
@@ -93,7 +94,7 @@ free list: +72
 ---
 
 ## 3. Benchmarks & Profiling
-Numbers are copied from [bench/results.md](bench/results.md) and [cuda/results.md](cuda/results.md). Nothing else was measured.
+Numbers are copied from [bench/results.md](bench/results.md), [cuda/results.md](cuda/results.md) and [docs/opencl_vs_cuda.md](docs/opencl_vs_cuda.md). Nothing else was measured.
 
 ### my_malloc vs glibc malloc (`make bench`)
 * **Testbed:** 11th Gen Intel Core i5-11300H @ 3.10GHz, 8 CPUs from `nproc`, Linux 6.18.33.2-microsoft-standard-WSL2 (a virtual machine), gcc 13.3.0 `-O2`, glibc 2.39. Cache sizes and RAM were not recorded.
@@ -148,6 +149,12 @@ Every runtime call goes through [cuda/gpu_runtime.h](cuda/gpu_runtime.h). Buildi
 | `nvcc` | `hipcc` |
 
 **HIP status: not tested.** The HIP path has never been compiled or run on AMD hardware.
+### OpenCL version (`make opencl`)
+* **Testbed:** NVIDIA GeForce GTX 1650 laptop GPU, driver 610.74, OpenCL platform "OpenCL 3.0 CUDA 13.3.80" (1.2 API used), PCIe gen 3 at width x4 (`nvidia-smi`, read at idle), Intel Core i5-11300H, Windows, MSYS2 gcc 13.2.0 `-O2`. Three runs.
+* **Method:** same as the CUDA program: sizes 1 to 256 MiB, 1 warm-up copy, median of 11, timed with `clGetEventProfilingInfo`.
+* **Not comparable with the CUDA table:** this machine has a different GPU and a PCIe x4 link (about 3.94 GB/s peak by spec, not measured). Every kind measured 0.88 to 3.31 GB/s. The `my_malloc` rows used a 16-byte-aligned `_aligned_malloc` stand-in, because `src/myalloc.c` needs `mmap` and does not build on Windows.
+* Measured D2H at 128 MiB: pinned 3.04 to 3.09 GB/s, `malloc` 2.08 to 2.20 GB/s. For H2D, the pinned and `malloc` ranges overlap at every size except 32 MiB.
+* Full table, environment and the reasons the APIs differ (`ALLOC_HOST_PTR` is not guaranteed to be pinned, and `USE_HOST_PTR` may keep a device copy): [docs/opencl_vs_cuda.md](docs/opencl_vs_cuda.md). No HIP version was written: `hipcc` and an AMD GPU were not available.
 
 ---
 
@@ -158,6 +165,7 @@ Every runtime call goes through [cuda/gpu_runtime.h](cuda/gpu_runtime.h). Buildi
 * glibc with pthreads (tested with 2.39)
 * Valgrind for `make valgrind` (tested with 3.22.0)
 * CUDA toolkit (`nvcc`) and an NVIDIA GPU, only for `make cuda`
+* `opencl-headers`, `ocl-icd-opencl-dev` and a vendor OpenCL runtime (NVIDIA: the driver's `libnvidia-opencl`), only for `make opencl`; python3 with matplotlib for `make plot`
 
 ### Compilation
 ```bash
@@ -190,6 +198,8 @@ make bench                                  # my_malloc vs glibc at 1, 2, 4, 8 t
 make bench-lockstat                         # instrumented build: lock calls, contention, wait time
 make cuda                                   # needs nvcc and an NVIDIA GPU
 make cuda NVCC_EXTRA=-DBREAK_NO_WARMUP      # break-it build, prints a BROKEN BUILD banner
+make opencl                                 # OpenCL version; writes build/opencl.csv
+make plot OPENCL_CSV=build/opencl.csv       # CUDA (from cuda/results.md) vs OpenCL plot
 ```
 In gdb: `call my_heap_dump(stderr)`.
 
@@ -223,7 +233,7 @@ Every test calls `my_heap_check()` after every allocator operation. `test_free`,
 * **Sanitizers:** all 14 tests pass under `make asan` (ASan + UBSan), `make tsan` and `make valgrind`, with exit code 0 and no reports.
 * **Sanitizer blind spot:** ASan and Valgrind track the system `malloc`, so they see the whole 256 MiB region as one valid area. They do NOT report an overflow from one `my_malloc` block into the next, a use-after-free of a `my_free`d block, or corrupted free-list links. A one-off demo (`memset(a, 'X', 48)` on a 24-byte block) showed this. ASan printed nothing, Valgrind reported 0 errors, and `my_heap_check()` returned 5 (footer differs from header). UBSan still checks the C code and TSan still checks the locking. **The heap checker is what checks the heap internals.**
 * **Stress / fault injection:** 8 threads with seeded random malloc/free/realloc and byte patterns checked before every free. `ENOMEM` paths are tested by exhausting the region, by oversized requests and by an `RLIMIT_AS` `mmap` failure.
-* **CI:** [.github/workflows/ci.yml](.github/workflows/ci.yml) runs `make test`, `make asan`, `make tsan` and `make valgrind` on `ubuntu-24.04`, without benchmarks or CUDA. The badge above shows the result of the latest run.
+* **CI:** [.github/workflows/ci.yml](.github/workflows/ci.yml) runs `make test`, `make asan`, `make tsan` and `make valgrind` on `ubuntu-24.04`, without benchmarks or CUDA. A separate `opencl-build` job only compiles and links the OpenCL program (the runner has no GPU). It is marked `continue-on-error`, so it cannot fail the workflow. The badge above shows the result of the latest run.
 
 ---
 
@@ -239,9 +249,13 @@ Every test calls `my_heap_check()` after every allocator operation. `test_free`,
 ├── cuda/pinned.cu          # malloc / my_malloc / register / pinned copy timing
 ├── cuda/gpu_runtime.h      # CUDA or HIP (-DUSE_HIP) mapping and the GPU_OK error macro
 ├── cuda/results.md         # Measured CUDA runs, stretch and break-it results
-├── .github/workflows/ci.yml# CI: test, asan, tsan, valgrind
+├── opencl/bandwidth.c      # OpenCL 1.2 version of the transfer benchmark
+├── opencl/plot.py          # CUDA vs OpenCL plot (reads cuda/results.md and an OpenCL CSV)
+├── opencl/results/         # Measured OpenCL CSVs and program output
+├── docs/opencl_vs_cuda.md  # OpenCL vs CUDA table, environment, differences (+ .png plot)
+├── .github/workflows/ci.yml# CI: test, asan, tsan, valgrind; optional OpenCL build
 ├── ARCHITECTURE.md  EDGE_CASES.md  DESIGN.md
-└── Makefile                # all, test, asan, tsan, valgrind, bench, bench-strace, bench-lockstat, cuda, clean
+└── Makefile                # all, test, asan, tsan, valgrind, bench, bench-strace, bench-lockstat, cuda, opencl, opencl-build, plot, clean
 ```
 
 ---
@@ -260,6 +274,7 @@ Known limitations:
 * ASan and Valgrind cannot see bugs inside the region (see Testing).
 * A passing stress test covers only the interleavings that ran, and TSan reports races only on paths that executed.
 * Benchmark results come from one WSL2 VM and one execution. CUDA results come from Colab T4 VMs only. The HIP path is not tested.
+* OpenCL results come from one Windows laptop (GTX 1650, PCIe x4), not the CUDA machine, and use a stand-in for `my_malloc`. The Linux `make opencl` target has been compiled (WSL, gcc 13.3.0) but not linked or run.
 
 Future work:
 * [ ] ASan poisoning of free blocks, so ASan can see use-after-free inside the region
@@ -268,6 +283,7 @@ Future work:
 * [ ] Grow `my_realloc` of the last block into `top`
 * [ ] Add a "no free block next to `top`" checker rule
 * [ ] Compile and run the HIP path on AMD hardware
+* [ ] Run `make cuda` and `make opencl` on the same GPU for a one-to-one comparison
 
 ---
 

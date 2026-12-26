@@ -1,0 +1,44 @@
+Platform: NVIDIA CUDA (OpenCL 3.0 CUDA 13.3.80)
+GPU: NVIDIA GeForce GTX 1650 (NVIDIA Corporation)
+Driver version: 610.74, device version: OpenCL 3.0 CUDA
+Global memory: 4095 MiB, max single allocation: 1023 MiB, base address alignment: 4096 bits
+Timed copies per cell: 11 (median), plus 1 warm-up copy
+
+| Size (MiB) | Host memory | H2D GB/s | D2H GB/s |
+|---|---|---|---|
+| 1 | malloc | 3.11 | 3.23 |
+| 1 | my_malloc | 2.41 | 3.28 |
+| 1 | pinned | 2.44 | 3.28 |
+| 1 | my_malloc+use_host_ptr | 2.54 | 3.29 |
+| 2 | malloc | 2.92 | 2.94 |
+| 2 | my_malloc | 2.88 | 2.77 |
+| 2 | pinned | 3.07 | 3.20 |
+| 2 | my_malloc+use_host_ptr | 3.06 | 3.29 |
+| 4 | malloc | 1.96 | 1.98 |
+| 4 | my_malloc | 1.05 | 1.46 |
+| 4 | pinned | 1.23 | 1.78 |
+| 4 | my_malloc+use_host_ptr | 1.17 | 2.58 |
+| 8 | malloc | 0.88 | 1.46 |
+| 8 | my_malloc | 1.49 | 2.79 |
+| 8 | pinned | 2.87 | 3.09 |
+| 8 | my_malloc+use_host_ptr | 2.14 | 3.17 |
+| 16 | malloc | 1.99 | 2.11 |
+| 16 | my_malloc | 1.97 | 2.09 |
+| 16 | pinned | 2.43 | 3.13 |
+| 16 | my_malloc+use_host_ptr | 1.66 | 3.15 |
+| 32 | malloc | 1.88 | 2.14 |
+| 32 | my_malloc | 1.82 | 1.95 |
+| 32 | pinned | 2.28 | 3.09 |
+| 32 | my_malloc+use_host_ptr | 2.31 | 3.10 |
+| 64 | malloc | 1.95 | 2.12 |
+| 64 | my_malloc | 1.80 | 2.15 |
+| 64 | pinned | 1.99 | 3.10 |
+| 64 | my_malloc+use_host_ptr | 2.28 | 3.05 |
+| 128 | malloc | 1.84 | 2.20 |
+| 128 | my_malloc | 1.90 | 1.93 |
+| 128 | pinned | 1.66 | 3.09 |
+| 128 | my_malloc+use_host_ptr | 2.04 | 2.56 |
+| 256 | malloc | 1.13 | 1.46 |
+| 256 | my_malloc | skipped (host allocation failed) | skipped |
+| 256 | pinned | 1.80 | 2.92 |
+| 256 | my_malloc+use_host_ptr | skipped (host allocation failed) | skipped |
