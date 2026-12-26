@@ -97,7 +97,7 @@ Numbers are copied from [bench/results.md](bench/results.md) and [cuda/results.m
 
 ### my_malloc vs glibc malloc (`make bench`)
 * **Testbed:** 11th Gen Intel Core i5-11300H @ 3.10GHz, 8 CPUs from `nproc`, Linux 6.18.33.2-microsoft-standard-WSL2 (a virtual machine), gcc 13.3.0 `-O2`, glibc 2.39. Cache sizes and RAM were not recorded.
-* **Tools Used:** `clock_gettime(CLOCK_MONOTONIC)` only. No `perf`, `massif` or lock counters were used.
+* **Tools Used:** `clock_gettime(CLOCK_MONOTONIC)` for throughput, a separate lock-wait counter build (`make bench-lockstat`) for `my_malloc`'s mutex, `strace -f -c` for system call counts (`make bench-strace`), and one `perf stat` run (user-space events only, perf 6.8 binary on the 6.18 WSL2 kernel).
 * **Workload:** seed 12345, a per-thread xorshift64* generator, 500000 malloc-or-free operations per thread, sizes 16 to 2048 B, at most 16 MiB live. One warm-up run, then the median of 5 runs. Mops/s is million calls per second over all threads.
 
 | Workload / Benchmark | Baseline (glibc malloc, `-O2`) | This Project (my_malloc) | Delta (my_malloc / glibc) |
@@ -107,7 +107,10 @@ Numbers are copied from [bench/results.md](bench/results.md) and [cuda/results.m
 | 4 threads | 92.63 Mops/s | 9.68 Mops/s | 0.10x |
 | 8 threads | 206.93 Mops/s | 4.49 Mops/s | 0.02x |
 
-* Measured: `my_malloc` got slower each time threads were added, and glibc got faster. The global mutex is the expected cause, but it was not measured.
+* Measured: `my_malloc` got slower each time threads were added, and glibc got faster.
+* Lock-wait counter (separate instrumented build, one run): 0 contended lock calls at 1 thread. At 2, 4 and 8 threads, 15.7%, 15.7% and 20.1% of calls found the lock held, and threads spent at least 39%, 51% and 62% of their time waiting for it. Waiting explains part of the slowdown, not all of it; the rest was not measured. Details: [bench/results.md](bench/results.md).
+* strace (counts only, one run each): both allocators made 18 futex calls at 1 thread. At 2, 4 and 8 threads glibc made 28, 43 and 70, and `my_malloc` made 11161, 50969 and 119358, which is 99% or more of its system call time.
+* perf stat (one run, `my_malloc` at 8 threads, no baseline): 4.8 CPUs busy on average, and 75% of CPU time (16.62 of 22.06 s) was kernel time.
 * The spread between glibc runs is wide (107.75 to 299.57 Mops/s at 8 threads). These results come from one machine, one workload and one execution.
 
 ### Pageable vs pinned host memory (`make cuda`)
@@ -183,6 +186,8 @@ Rules: `my_malloc(0)` returns NULL. `my_realloc(p, 0)` frees and returns NULL (o
 
 ```bash
 make bench                                  # my_malloc vs glibc at 1, 2, 4, 8 threads (takes a few minutes)
+./build/bench my_malloc 8                   # one allocator, one thread count (for strace / perf)
+make bench-lockstat                         # instrumented build: lock calls, contention, wait time
 make cuda                                   # needs nvcc and an NVIDIA GPU
 make cuda NVCC_EXTRA=-DBREAK_NO_WARMUP      # break-it build, prints a BROKEN BUILD banner
 ```
@@ -229,13 +234,14 @@ Every test calls `my_heap_check()` after every allocator operation. `test_free`,
 ├── tests/test_*.c          # 14 test programs (unit, edge cases, threads, deliberate corruption)
 ├── tests/check.h           # CHECK, HEAP_OK and run_isolated (fork) helpers
 ├── bench/bench.c           # Seeded multi-thread workload, my_malloc vs glibc
+├── bench/lockstat.c        # Benchmark-only lock-wait counter (linked with --wrap)
 ├── bench/results.md        # Measured benchmark output and machine details
 ├── cuda/pinned.cu          # malloc / my_malloc / register / pinned copy timing
 ├── cuda/gpu_runtime.h      # CUDA or HIP (-DUSE_HIP) mapping and the GPU_OK error macro
 ├── cuda/results.md         # Measured CUDA runs, stretch and break-it results
 ├── .github/workflows/ci.yml# CI: test, asan, tsan, valgrind
 ├── ARCHITECTURE.md  EDGE_CASES.md  DESIGN.md
-└── Makefile                # all, test, asan, tsan, valgrind, bench, cuda, clean
+└── Makefile                # all, test, asan, tsan, valgrind, bench, bench-strace, bench-lockstat, cuda, clean
 ```
 
 ---
