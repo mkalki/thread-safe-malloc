@@ -93,10 +93,12 @@ opencl-build: | $(BUILD)
 	$(CC) $(CFLAGS) $(BENCH_OPT) opencl/bandwidth.c $(LIB_SRC) $(OPENCL_LIBS) -o $(BUILD)/bandwidth
 opencl: opencl-build
 	./$(BUILD)/bandwidth $(BUILD)/opencl.csv
-# Plot CUDA (parsed from cuda/results.md) vs OpenCL (a CSV from `make opencl`).
-# Needs python3 + matplotlib. Also writes the parsed CUDA numbers as CSV.
-OPENCL_CSV ?= opencl/results_opencl.csv
+# Plot CUDA vs OpenCL. CUDA_SRC is the saved output of ./build/pinned (or
+# cuda/results.md); OPENCL_CSV comes from `make opencl`. Needs python3 + matplotlib.
+CUDA_SRC   ?= opencl/results/colab_t4_cuda.txt
+OPENCL_CSV ?= opencl/results/colab_t4_opencl.csv
+PLOT_OUT   ?= docs/opencl_vs_cuda.png
 plot:
-	python3 opencl/plot.py cuda/results.md $(OPENCL_CSV) docs/opencl_vs_cuda.png opencl/results_cuda.csv
+	python3 opencl/plot.py $(CUDA_SRC) $(OPENCL_CSV) $(PLOT_OUT)
 clean:
 	rm -rf $(BUILD)
