@@ -1,5 +1,6 @@
 #include "check.h"
 #include <errno.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -226,6 +227,49 @@ static int test_dirty_rounds(void) {
     return 0;
 }
 
+/*
+ * The memset runs after my_calloc drops the lock. 4 threads each dirty a
+ * block, free it, calloc the same size (often getting another thread's
+ * dirty block back) and check every byte is zero while the other threads
+ * keep allocating. Under `make tsan` this also checks that the unlocked
+ * memset never races with the allocator or the checker.
+ */
+#define CALLOC_THREADS 4
+#define CALLOC_ROUNDS 500
+
+static void *calloc_worker(void *arg) {
+    size_t seed = (size_t)(uintptr_t)arg;
+    for (size_t i = 0; i < CALLOC_ROUNDS; i++) {
+        size_t n = 1 + (seed * 131 + i * 37) % 3000;
+        unsigned char *p = my_malloc(n);
+        if (p == NULL) return (void *)1;
+        memset(p, 0xA5, n);
+        my_free(p);
+        unsigned char *q = my_calloc(n, 1);
+        if (q == NULL || !all_zero(q, n) || my_heap_check() != 0) return (void *)1;
+        memset(q, 0x5A, n); /* leave it dirty for the next thread */
+        my_free(q);
+        if (my_heap_check() != 0) return (void *)1;
+    }
+    return NULL;
+}
+
+static int test_threaded_dirty_calloc(void) {
+    pthread_t t[CALLOC_THREADS];
+    for (size_t i = 0; i < CALLOC_THREADS; i++) {
+        CHECK(pthread_create(&t[i], NULL, calloc_worker, (void *)(uintptr_t)(i + 1)) == 0, "pthread_create");
+    }
+    int bad = 0;
+    for (size_t i = 0; i < CALLOC_THREADS; i++) {
+        void *res = NULL;
+        CHECK(pthread_join(t[i], &res) == 0, "pthread_join");
+        bad |= res != NULL;
+    }
+    CHECK(!bad, "a thread saw non-zero calloc memory or a failed heap check");
+    HEAP_OK();
+    return 0;
+}
+
 int main(void) {
     int failed = 0;
     failed |= run_isolated("basic", test_basic);
@@ -238,6 +282,7 @@ int main(void) {
     failed |= run_isolated("dirty_reuse_coalesced", test_dirty_reuse_coalesced);
     failed |= run_isolated("dirty_reuse_after_top_absorb", test_dirty_reuse_after_top_absorb);
     failed |= run_isolated("dirty_rounds", test_dirty_rounds);
+    failed |= run_isolated("threaded_dirty_calloc", test_threaded_dirty_calloc);
     if (failed) {
         return 1;
     }

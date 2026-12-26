@@ -57,7 +57,7 @@ Alternative rejected: address-ordered list (less fragmentation, O(n) insert).
 - malloc: lock, init region if needed, search free list first fit, split or extend `top`, mark allocated, unlock.
 - free: lock, validate pointer (best effort), mark free, merge with next and previous if free, absorb into `top` if adjacent, otherwise push to list head, unlock.
 - realloc: shrink in place (split), else absorb a free next block, else, if the block ends at `top` and `region_end - header >= new size`, move `top` up, else allocate, copy `min(old, new)` payload bytes, free the old block.
-- calloc: overflow check, malloc, zero the payload (always, even for reused blocks).
+- calloc: lock, overflow check, malloc, unlock, then zero the payload outside the lock (always, even for reused blocks; skipped only for a fresh mapped block). Only the caller holds the block's address, so the memset needs no lock.
 
 ## Coalescing with boundary tags
 The footer of the previous block sits directly before our header, so the previous block's size is readable without walking the list.

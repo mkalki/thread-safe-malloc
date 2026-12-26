@@ -618,10 +618,12 @@ void *my_realloc(void *ptr, size_t size) {
  *      size > SIZE_MAX / nmemb (integer division, nmemb != 0). Checking by
  *      division never multiplies, so the check itself cannot overflow.
  *   3. malloc the product (above MAX_REGION_REQUEST it becomes a fresh mapping).
- *   4. memset exactly `total` bytes to 0, always. A block from the free list
- *      holds old user data and the free-list links. Memory taken from top
- *      may also be dirty, because top moves back down when a block is freed
- *      next to it. So "fresh from mmap" is never assumed.
+ *   4. memset exactly `total` bytes to 0, in my_calloc AFTER the unlock.
+ *      A block from the free list holds old user data and the free-list
+ *      links. Memory taken from top may also be dirty, because top moves
+ *      back down when a block is freed next to it. So "fresh from mmap" is
+ *      never assumed.
+ * This helper does steps 1-3 only; it does not zero.
  */
 static void *calloc_unlocked(size_t nmemb, size_t size) {
     if (nmemb == 0 || size == 0) {
@@ -631,26 +633,27 @@ static void *calloc_unlocked(size_t nmemb, size_t size) {
         errno = ENOMEM;
         return NULL;
     }
-    size_t total = nmemb * size;
-    void *p = malloc_unlocked(total);
-    if (p == NULL) {
-        return NULL; /* errno set by malloc_unlocked */
-    }
-    /*
-     * A mapped block is a new anonymous mapping, and the kernel hands those
-     * out zero-filled, so memset would only touch every page for nothing.
-     * Region memory may be dirty (see step 4) and is always cleared.
-     */
-    if (total <= MYALLOC_MAX_REGION_REQUEST) {
-        memset(p, 0, total);
-    }
-    return p;
+    return malloc_unlocked(nmemb * size); /* NULL: errno set by malloc_unlocked */
 }
 
+/*
+ * The memset runs outside the lock. Once calloc_unlocked returns, the block
+ * is marked allocated and only this caller knows its address, so no other
+ * thread can read or write those payload bytes; the allocator itself never
+ * touches an allocated payload (the checker and dump read headers, footers
+ * and free-list links only). Zeroing up to 256 MiB no longer blocks every
+ * other thread.
+ * A mapped block is a new anonymous mapping, which the kernel hands out
+ * zero-filled, so it is skipped. p != NULL means the product did not
+ * overflow, so nmemb * size is safe to compute again.
+ */
 void *my_calloc(size_t nmemb, size_t size) {
     pthread_mutex_lock(&heap_lock);
     void *p = calloc_unlocked(nmemb, size);
     pthread_mutex_unlock(&heap_lock);
+    if (p != NULL && nmemb * size <= MYALLOC_MAX_REGION_REQUEST) {
+        memset(p, 0, nmemb * size);
+    }
     return p;
 }
 

@@ -29,7 +29,7 @@ The design is deliberately simple. It uses one region, one list and one lock, so
   * Requests too big for the region (more than `MYALLOC_MAX_REGION_REQUEST`, region - 32 bytes) get their own `mmap` and are `munmap`ed on free, as glibc does for large requests.
   * An explicit, doubly linked LIFO free list with first fit. A block is split when the remainder is at least 32 bytes.
   * O(1) coalescing with both neighbours through boundary tags. A free block that ends at `top` is absorbed into `top`.
-  * `my_realloc` shrinks in place, grows into a free next block or (for the last block) into unused space at `top`, or moves. `my_calloc` checks for overflow and always zeroes.
+  * `my_realloc` shrinks in place, grows into a free next block or (for the last block) into unused space at `top`, or moves. `my_calloc` checks for overflow and always zeroes, after releasing the lock.
   * One global `pthread_mutex_t`. Each public function locks once and calls an `*_unlocked` helper.
   * `pthread_atfork` handlers, registered at load, so a `fork()` while another thread is inside the allocator does not leave the child with a locked mutex.
   * `my_heap_check()` checks 11 numbered invariants. `my_heap_dump()` prints every block, the free list and any mapped blocks.
@@ -261,7 +261,7 @@ Every test calls `my_heap_check()` after every allocator operation. `test_free`,
 | `test_split` | E14, E15 | Remainders 32 and 48 split, 16 and 0 do not, and two blocks come from one |
 | `test_coalesce` | E16 to E20 | Four neighbour cases, the region start, absorption into `top`, six free orders, and a random run |
 | `test_realloc` | E21 to E26 | NULL/0 rules, shrink, grow in place, move, failure keeps the old block, and the last block growing into `top`, including in a nearly full region with a free hole in the middle |
-| `test_calloc` | E27 to E29 | Overflow, zero sizes, and zeroed reuse of dirty blocks |
+| `test_calloc` | E27 to E29 | Overflow, zero sizes, zeroed reuse of dirty blocks, and 4 threads calloc-ing each other's dirty blocks |
 | `test_threads` | E1, E30 to E33 | An 8-thread first-call race, an 8 x 2000 random stress run with byte patterns, and cross-thread free |
 | `test_fork` | E45 | 100 forks while another thread allocates; each child allocates, frees and passes the heap check within 2 s |
 | `test_corrupt` | E13, E20, E35, E46, E47 | 14 deliberate corruptions, each caught with the right code (including a free block next to `top` with every other rule intact, and two broken mapped-block headers), and the dump format |
