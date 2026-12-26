@@ -19,3 +19,14 @@ jobs:
         run: make tsan
       - name: make valgrind
         run: make valgrind
+  # Optional: compiles and links the OpenCL benchmark only. The runner has no
+  # GPU, so the program is never run here. A failure does not fail the workflow.
+  opencl-build:
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenCL headers and ICD loader
+        run: sudo apt-get update && sudo apt-get install -y build-essential opencl-headers ocl-icd-opencl-dev
+      - name: make opencl-build
+        run: make opencl-build
