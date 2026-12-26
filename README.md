@@ -29,7 +29,7 @@ The design is deliberately simple. It uses one region, one list and one lock, so
   * Requests too big for the region (more than `MYALLOC_MAX_REGION_REQUEST`, region - 32 bytes) get their own `mmap` and are `munmap`ed on free, as glibc does for large requests.
   * An explicit, doubly linked LIFO free list with first fit. A block is split when the remainder is at least 32 bytes.
   * O(1) coalescing with both neighbours through boundary tags. A free block that ends at `top` is absorbed into `top`.
-  * `my_realloc` shrinks in place, grows into a free next block, or moves. `my_calloc` checks for overflow and always zeroes.
+  * `my_realloc` shrinks in place, grows into a free next block or (for the last block) into unused space at `top`, or moves. `my_calloc` checks for overflow and always zeroes.
   * One global `pthread_mutex_t`. Each public function locks once and calls an `*_unlocked` helper.
   * `pthread_atfork` handlers, registered at load, so a `fork()` while another thread is inside the allocator does not leave the child with a locked mutex.
   * `my_heap_check()` checks 11 numbered invariants. `my_heap_dump()` prints every block, the free list and any mapped blocks.
@@ -260,7 +260,7 @@ Every test calls `my_heap_check()` after every allocator operation. `test_free`,
 | `test_bad_free` / `test_debug_free` | E10, E11 | Double, foreign, misaligned and interior frees are ignored (normal build) or abort (debug build) |
 | `test_split` | E14, E15 | Remainders 32 and 48 split, 16 and 0 do not, and two blocks come from one |
 | `test_coalesce` | E16 to E20 | Four neighbour cases, the region start, absorption into `top`, six free orders, and a random run |
-| `test_realloc` | E21 to E26 | NULL/0 rules, shrink, grow in place, move, failure keeps the old block, and the last block |
+| `test_realloc` | E21 to E26 | NULL/0 rules, shrink, grow in place, move, failure keeps the old block, and the last block growing into `top`, including in a nearly full region with a free hole in the middle |
 | `test_calloc` | E27 to E29 | Overflow, zero sizes, and zeroed reuse of dirty blocks |
 | `test_threads` | E1, E30 to E33 | An 8-thread first-call race, an 8 x 2000 random stress run with byte patterns, and cross-thread free |
 | `test_fork` | E45 | 100 forks while another thread allocates; each child allocates, frees and passes the heap check within 2 s |
@@ -308,7 +308,6 @@ Known limitations:
 * Not a drop-in `malloc` replacement and not async-signal-safe.
 * Invalid-free detection is best effort. A double free after the block was reused, or an interior pointer that looks like a valid header, is not caught.
 * Splitting can leave up to 16 bytes of waste in a block. `my_calloc` zeroes only `n * s` bytes, not the rounded-up spare bytes.
-* `my_realloc` of the last block (next to `top`) always moves when it grows.
 * `my_realloc(p, 0)` frees and returns NULL. Standard `realloc` leaves this case implementation-defined.
 * ASan and Valgrind cannot see bugs inside the region (see Testing).
 * A passing stress test covers only the interleavings that ran, and TSan reports races only on paths that executed.
@@ -319,7 +318,6 @@ Future work:
 * [ ] ASan poisoning of free blocks, so ASan can see use-after-free inside the region
 * [ ] Per-thread arenas or size classes, benchmarked against the global-lock version
 * [ ] `cudaHostRegister` on the whole region instead of each buffer
-* [ ] Grow `my_realloc` of the last block into `top`
 * [ ] Compile and run the HIP path on AMD hardware
 * [ ] Repeat the same-GPU OpenCL vs CUDA runs to get a spread, and run OpenCL on a non-NVIDIA driver
 

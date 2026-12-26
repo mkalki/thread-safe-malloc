@@ -56,7 +56,7 @@ Alternative rejected: address-ordered list (less fragmentation, O(n) insert).
 ## Operations
 - malloc: lock, init region if needed, search free list first fit, split or extend `top`, mark allocated, unlock.
 - free: lock, validate pointer (best effort), mark free, merge with next and previous if free, absorb into `top` if adjacent, otherwise push to list head, unlock.
-- realloc: shrink in place (split), else absorb a free next block, else allocate, copy `min(old, new)` payload bytes, free the old block.
+- realloc: shrink in place (split), else absorb a free next block, else, if the block ends at `top` and `region_end - header >= new size`, move `top` up, else allocate, copy `min(old, new)` payload bytes, free the old block.
 - calloc: overflow check, malloc, zero the payload (always, even for reused blocks).
 
 ## Coalescing with boundary tags

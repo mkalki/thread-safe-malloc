@@ -584,7 +584,22 @@ static void *realloc_unlocked(void *ptr, size_t size) {
         trim_block(hdr, bsize); /* give back what we do not need */
         return ptr;
     }
-    /* Next block is allocated, too small, or is top (not implemented). */
+    /*
+     * Grow into top: the block is the last one (it ends exactly at top), so
+     * the bytes after it are unused region. Only the growth must fit:
+     *   new end = hdr + bsize, which must be <= region_end
+     *   i.e. region_end - hdr >= bsize
+     * Moving instead would need a whole new block of bsize bytes, which can
+     * fail near the region end even though the growth would fit here.
+     * A free block never sits next to top (checker rule 10), so this case
+     * and the free-next case above cannot both apply.
+     */
+    if ((uint8_t *)next == top && (size_t)(region_end - (uint8_t *)hdr) >= bsize) {
+        set_block(hdr, bsize, 1); /* header, and the footer at hdr + bsize - 8 */
+        top = (uint8_t *)hdr + bsize;
+        return ptr;
+    }
+    /* Next block is allocated or too small, or top has too little room. */
     return realloc_move(hdr, size);
 }
 

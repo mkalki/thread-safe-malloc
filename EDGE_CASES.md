@@ -36,7 +36,7 @@
 - E23: Grow into a free next block: same pointer, contents preserved.
 - E24: Grow when the next block is allocated: moves, contents preserved up to `min(old, new)`, old block freed.
 - E25: Grow failure (too large): returns NULL, old block still valid and unchanged.
-- E26: Realloc of the last block next to `top`: moves (growing into `top` is not implemented); document it.
+- E26: Realloc of the last block next to `top`: grows in place by moving `top` up when `region_end - header >= new block size`, so only the growth must fit; otherwise it tries to move and, if that fails, returns NULL with `ENOMEM` and keeps the old block. Tests: `last_block_grows_into_top` and `grow_into_top_near_end` (region nearly full, a free hole in the middle) in `tests/test_realloc.c`.
 
 ## Calloc
 - E27: `nmemb * size` overflow: NULL with `ENOMEM`.

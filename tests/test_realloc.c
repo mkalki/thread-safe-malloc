@@ -1,5 +1,6 @@
 #include "check.h"
 #include <errno.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -269,8 +270,8 @@ static int test_failure_keeps_block(void) {
     return 0;
 }
 
-/* E26: the last block, next to top, cannot grow into top: it moves. */
-static int test_last_block_moves(void) {
+/* E26: the last block, next to top, grows in place by moving top up. */
+static int test_last_block_grows_into_top(void) {
     unsigned char *spacer = my_malloc(16);
     unsigned char *p = my_malloc(80); /* last block: ends at top */
     HEAP_OK();
@@ -281,11 +282,77 @@ static int test_last_block_moves(void) {
     HEAP_OK();
     printf("-- after realloc(p, 200)\n");
     show_heap();
-    CHECK(r != NULL && r != p, "last block must move (growing into top is not implemented)");
+    CHECK(r == p, "last block must grow in place into top");
+    CHECK(hdr_alloc(p) == 1 && hdr_size(p) == 224, "block must be allocated, 224 bytes");
     CHECK(mismatch(r, 80, 44) < 0, "contents lost");
-    CHECK(hdr_alloc(p) == 0, "old block must be freed");
+    /* top moved to p's header + 224, so the next block's payload is at p + 224. */
+    unsigned char *q = my_malloc(16);
+    HEAP_OK();
+    CHECK(q == p + 224, "top must be right after the grown block (%p vs %p)", (void *)q, (void *)(p + 224));
+    my_free(q);
     my_free(r);
     my_free(spacer);
+    HEAP_OK();
+    return 0;
+}
+
+/*
+ * E26 near the region end: the region is full except for a 512 KiB + 8 tail
+ * and a 64 KiB free hole in the middle. Growing the last block (1 MiB) to
+ * 1.25 MiB needs only 256 KiB more, which the tail has. Moving would need a
+ * whole new 1.25 MiB block, which neither the hole nor the tail can hold.
+ *   layout:  +8 filler | mid (64 KiB) | last (1 MiB) | tail | region end
+ *   filler block = REGION - 64K - 1M - 512K - 16, so the tail is 512K + 8
+ *   (region usable bytes are REGION - 8, which is 8 mod 16).
+ */
+static int test_grow_into_top_near_end(void) {
+    const size_t K = 1024, M = 1024 * 1024;
+    const size_t filler_block = MYALLOC_REGION_SIZE - 64 * K - M - 512 * K - 16;
+    unsigned char *filler = my_malloc(filler_block - 16);
+    unsigned char *mid = my_malloc(64 * K - 16);
+    unsigned char *last = my_malloc(M - 16);
+    HEAP_OK();
+    CHECK(filler != NULL && mid != NULL && last != NULL, "setup allocations failed");
+    unsigned char *region = filler - 16; /* first payload = region start + 16 */
+    unsigned char *region_end = region + MYALLOC_REGION_SIZE;
+    unsigned char *last_hdr = last - 8;
+    CHECK(region_end - (last_hdr + M) == (ptrdiff_t)(512 * K + 8), "tail must be 512 KiB + 8");
+
+    /* The region is full: the tail cannot hold a 512 KiB request (block 512K + 16). */
+    errno = 0;
+    CHECK(my_malloc(512 * K) == NULL && errno == ENOMEM, "region must be full");
+    HEAP_OK();
+    my_free(mid); /* a 64 KiB hole, not next to top, so it goes on the list */
+    HEAP_OK();
+    fill(last, M - 16, 77);
+    printf("-- grow near end: before realloc(last, 1.25 MiB - 16)\n");
+    show_heap();
+
+    unsigned char *r = my_realloc(last, M + 256 * K - 16); /* block 1.25 MiB */
+    HEAP_OK();
+    printf("-- after realloc(last, 1.25 MiB - 16)\n");
+    show_heap();
+    CHECK(r == last, "must grow in place (moving needs 1.25 MiB, nobody has it)");
+    CHECK(hdr_size(r) == M + 256 * K, "block must be 1.25 MiB, got %zu", hdr_size(r));
+    CHECK(mismatch(r, M - 16, 77) < 0, "contents lost at %ld", mismatch(r, M - 16, 77));
+    CHECK(hdr_alloc(mid) == 0 && hdr_size(mid) == 64 * K, "the hole must stay free and unchanged");
+
+    /* Largest block that still fits: room = region_end - header, rounded down to 16. */
+    size_t room = (size_t)(region_end - last_hdr); /* 1.5 MiB + 8 */
+    size_t max_block = room & ~(size_t)15;
+    errno = 0;
+    CHECK(my_realloc(r, max_block - 16 + 1) == NULL && errno == ENOMEM, "one byte too many must fail");
+    HEAP_OK();
+    CHECK(hdr_alloc(r) == 1 && hdr_size(r) == M + 256 * K, "failed grow must keep the old block");
+    CHECK(mismatch(r, M - 16, 77) < 0, "failed grow changed contents");
+    CHECK(my_realloc(r, max_block - 16) == r, "the exact largest size must grow in place");
+    HEAP_OK();
+    CHECK(hdr_size(r) == max_block, "block must be %zu, got %zu", max_block, hdr_size(r));
+    CHECK(mismatch(r, M - 16, 77) < 0, "contents lost after the largest grow");
+
+    my_free(r);
+    HEAP_OK();
+    my_free(filler);
     HEAP_OK();
     return 0;
 }
@@ -306,7 +373,8 @@ int main(void) {
     failed |= run_isolated("grow_small_next_moves", test_grow_small_next_moves);
     failed |= run_isolated("move_copies_old_size", test_move_copies_old_size);
     failed |= run_isolated("failure_keeps_block", test_failure_keeps_block);
-    failed |= run_isolated("last_block_moves", test_last_block_moves);
+    failed |= run_isolated("last_block_grows_into_top", test_last_block_grows_into_top);
+    failed |= run_isolated("grow_into_top_near_end", test_grow_into_top_near_end);
     if (failed) {
         return 1;
     }
