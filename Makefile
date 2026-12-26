@@ -15,7 +15,7 @@ LIB_SRC    := src/myalloc.c
 TEST_SRCS  := $(wildcard tests/test_*.c)
 TEST_NAMES := $(basename $(notdir $(TEST_SRCS)))
 
-.PHONY: all test asan tsan valgrind bench bench-strace bench-lockstat cuda clean
+.PHONY: all test asan tsan valgrind bench bench-strace bench-lockstat cuda opencl opencl-build plot clean
 
 all: $(BUILD)/myalloc.o
 
@@ -85,5 +85,18 @@ cuda: | $(BUILD)
 	$(NVCC) -O2 $(NVCC_EXTRA) -Iinclude -Icuda cuda/pinned.cu $(BUILD)/myalloc_cuda.o -Xcompiler -pthread -o $(BUILD)/pinned
 	./$(BUILD)/pinned
 
+# OpenCL 1.2 version of the CUDA transfer benchmark. Needs the OpenCL headers
+# (opencl-headers), the ICD loader (ocl-icd-opencl-dev) and a GPU vendor ICD
+# (NVIDIA: the driver's libnvidia-opencl). Never run in CI (no GPU there).
+OPENCL_LIBS ?= -lOpenCL
+opencl-build: | $(BUILD)
+	$(CC) $(CFLAGS) $(BENCH_OPT) opencl/bandwidth.c $(LIB_SRC) $(OPENCL_LIBS) -o $(BUILD)/bandwidth
+opencl: opencl-build
+	./$(BUILD)/bandwidth $(BUILD)/opencl.csv
+# Plot CUDA (parsed from cuda/results.md) vs OpenCL (a CSV from `make opencl`).
+# Needs python3 + matplotlib. Also writes the parsed CUDA numbers as CSV.
+OPENCL_CSV ?= opencl/results_opencl.csv
+plot:
+	python3 opencl/plot.py cuda/results.md $(OPENCL_CSV) docs/opencl_vs_cuda.png opencl/results_cuda.csv
 clean:
 	rm -rf $(BUILD)
