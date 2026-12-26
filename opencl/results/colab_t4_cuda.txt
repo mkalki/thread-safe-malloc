@@ -1,0 +1,46 @@
+mkdir -p build
+cc -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -pthread -Iinclude -O2 -c src/myalloc.c -o build/myalloc_cuda.o
+nvcc -O2  -Iinclude -Icuda cuda/pinned.cu build/myalloc_cuda.o -Xcompiler -pthread -o build/pinned
+./build/pinned
+GPU: Tesla T4
+Driver API version: 13.0, runtime version: 13.0
+Timed copies per cell: 11 (median), plus 1 warm-up copy
+
+| Size (MiB) | Host memory | H2D GB/s | D2H GB/s |
+|---|---|---|---|
+| 1 | malloc | 3.62 | 3.45 |
+| 1 | my_malloc | 3.54 | 3.22 |
+| 1 | pinned | 10.90 | 11.66 |
+| 1 | my_malloc+register | 10.80 | 11.60 |
+| 2 | malloc | 4.28 | 3.83 |
+| 2 | my_malloc | 4.25 | 3.80 |
+| 2 | pinned | 11.61 | 12.37 |
+| 2 | my_malloc+register | 11.48 | 12.34 |
+| 4 | malloc | 4.60 | 4.09 |
+| 4 | my_malloc | 4.33 | 3.60 |
+| 4 | pinned | 11.67 | 12.71 |
+| 4 | my_malloc+register | 11.85 | 12.72 |
+| 8 | malloc | 4.89 | 4.27 |
+| 8 | my_malloc | 4.91 | 4.29 |
+| 8 | pinned | 11.86 | 12.91 |
+| 8 | my_malloc+register | 11.81 | 12.75 |
+| 16 | malloc | 5.03 | 4.30 |
+| 16 | my_malloc | 5.06 | 4.01 |
+| 16 | pinned | 12.26 | 13.03 |
+| 16 | my_malloc+register | 11.92 | 12.82 |
+| 32 | malloc | 4.96 | 4.40 |
+| 32 | my_malloc | 4.12 | 3.98 |
+| 32 | pinned | 12.26 | 13.04 |
+| 32 | my_malloc+register | 12.03 | 12.91 |
+| 64 | malloc | 4.68 | 4.20 |
+| 64 | my_malloc | 4.64 | 4.34 |
+| 64 | pinned | 12.27 | 13.12 |
+| 64 | my_malloc+register | 12.12 | 13.03 |
+| 128 | malloc | 4.60 | 4.01 |
+| 128 | my_malloc | 4.17 | 4.45 |
+| 128 | pinned | 12.34 | 13.14 |
+| 128 | my_malloc+register | 12.05 | 12.97 |
+| 256 | malloc | 4.70 | 4.44 |
+| 256 | my_malloc | skipped (host allocation failed) | skipped |
+| 256 | pinned | 12.36 | 13.15 |
+| 256 | my_malloc+register | skipped (host allocation failed) | skipped |

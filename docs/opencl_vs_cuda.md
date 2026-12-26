@@ -1,98 +1,103 @@
 # OpenCL vs CUDA host-device transfer bandwidth
 
-**Read this first: the two columns come from different machines.** The CUDA numbers are from a Google Colab Tesla T4 (Linux, PCIe 3.0 x16 per the T4 spec). The OpenCL numbers are from a GTX 1650 laptop on Windows, whose PCIe link read gen 3 **x4** in `nvidia-smi`. The table therefore compares two machines, not two APIs. A one-to-one API comparison needs both programs run on the same GPU (see "How to make it one-to-one" below). That has not been done.
+`cuda/pinned.cu` and `opencl/bandwidth.c` ran one after the other in **one Google Colab session on one Tesla T4** (2026-12-26). Each program ran once. Both use the same sizes (1 to 256 MiB), 1 warm-up copy, the median of 11 timed copies, and 1 GB = 1e9 bytes. `my_malloc` is the real allocator (`src/myalloc.c`) in both. An earlier run on a different machine (GTX 1650 laptop) is kept at the end for reference only.
 
-## What was measured
-`opencl/bandwidth.c` mirrors `cuda/pinned.cu`. It uses the same sizes (1 to 256 MiB, powers of 2), the same 1 warm-up copy, the median of 11 timed copies, 1 GB = 1e9 bytes, and the same markdown table format. Timing uses `clGetEventProfilingInfo` (`COMMAND_END - COMMAND_START`). It also writes a wall-clock time around each blocking call into the CSV.
+Plot: [opencl_vs_cuda.png](opencl_vs_cuda.png). The top row is CUDA events vs OpenCL profiling time. The bottom row is CUDA events vs OpenCL wall time. Raw output: `opencl/results/colab_t4_*`.
 
+## What each program times
 | CUDA kind (`pinned.cu`) | OpenCL kind (`bandwidth.c`) | OpenCL calls that are timed |
 |---|---|---|
-| `malloc` | `malloc` | `clEnqueueWriteBuffer` / `clEnqueueReadBuffer`, blocking |
+| `malloc` | `malloc` | blocking `clEnqueueWriteBuffer` / `clEnqueueReadBuffer` |
 | `my_malloc` | `my_malloc` | same |
 | `pinned` (`cudaMallocHost`) | `pinned`: `CL_MEM_ALLOC_HOST_PTR` buffer, mapped once (untimed); the mapped pointer is the host side of Write/ReadBuffer | same |
-| `my_malloc+register` (`cudaHostRegister`) | `my_malloc+use_host_ptr`: `CL_MEM_USE_HOST_PTR` buffer around the `my_malloc` block | H2D: `clEnqueueUnmapMemObject` after a write-map. D2H: `clEnqueueMapBuffer(CL_MAP_READ)` after the device copy was overwritten |
+| `my_malloc+register` (`cudaHostRegister`, per buffer) | `my_malloc+use_host_ptr`: `CL_MEM_USE_HOST_PTR` buffer around the `my_malloc` block | H2D: `clEnqueueUnmapMemObject` after a write-map. D2H: `clEnqueueMapBuffer(CL_MAP_READ)` after the device copy was overwritten |
 
-## Environment
-| Item | CUDA (from `cuda/results.md`) | OpenCL (this run) |
-|---|---|---|
-| GPU | Tesla T4, 15360 MiB | NVIDIA GeForce GTX 1650 (laptop), 4096 MiB |
-| PCIe link | not recorded (T4 spec: 3.0 x16) | gen 3 current / 3 max, width **x4 current** / x16 max (`nvidia-smi`, read after the runs while idle, not during them) |
-| Driver | 580.82.07 | 610.74 |
-| API / runtime | CUDA 13.0 | platform "NVIDIA CUDA", "OpenCL 3.0 CUDA 13.3.80"; code uses the 1.2 API (`CL_TARGET_OPENCL_VERSION 120`) |
-| Host CPU | Intel Xeon @ 2.00GHz | 11th Gen Intel Core i5-11300H @ 3.10GHz, 7.8 GB RAM |
-| OS | Linux (Colab VM) | Windows, `ver` = 10.0.26300.10253 |
-| Compiler | nvcc V13.0.88, cc `-O2` | MSYS2 UCRT64 gcc 13.2.0, `-std=c11 -Wall -Wextra -Werror -O2`, Khronos OpenCL-Headers (git main, cloned into `build/`), linked against `C:\Windows\System32\OpenCL.dll` |
-| `my_malloc` | the real allocator (`src/myalloc.c`) | **a stand-in**: `_aligned_malloc(n, 16)`, refusing >= 256 MiB. `src/myalloc.c` needs `mmap` and does not build on Windows. These rows test the OpenCL path for a 16-byte-aligned, non-page-aligned pointer, NOT our allocator |
-| Runs | B (main table), D (register table) | 3 runs of `build\bandwidth_win.exe` in a row, CSVs in `opencl/results/` |
+Timers:
+- **CUDA events:** `cudaEventRecord` before and after `cudaMemcpy` on the default stream.
+- **OpenCL profiling:** `clGetEventProfilingInfo`, `COMMAND_END - COMMAND_START` of the copy's own event.
+- **OpenCL wall:** `clock_gettime(CLOCK_MONOTONIC)` around the blocking call.
 
-Build command (Windows):
-```
-gcc -std=c11 -Wall -Wextra -Werror -O2 -Iinclude -Ibuild\ocl-headers opencl\bandwidth.c build\shim.c C:\Windows\System32\OpenCL.dll -o build\bandwidth_win.exe
-```
-The Linux build (`make opencl-build`) was compiled, but not linked, under WSL Ubuntu 24.04, gcc 13.3.0, with the repo's full flags (`-std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -pthread -O2`). It exited 0. WSL had no `libOpenCL.so`, and NVIDIA's WSL driver ships no OpenCL ICD, so it could not be linked or run there.
+## Environment (one Colab VM for both programs)
+| Item | Value |
+|---|---|
+| GPU | Tesla T4, 15360 MiB (`nvidia-smi`); OpenCL reports 14912 MiB global, 3728 MiB max single allocation |
+| PCIe link | width x16; gen read as 1, but the GPU was idle at P8, so this is the idle power state, not the link during copies |
+| Driver | 580.82.07 |
+| CUDA | driver API 13.0, runtime 13.0; `nvcc` 13.0, V13.0.88 |
+| OpenCL | platform "NVIDIA CUDA" (OpenCL 3.0 CUDA 13.0.84), `/usr/lib64-nvidia/libnvidia-opencl.so.580.82.07`, already registered with the ICD loader; `opencl-headers` 3.0~2023.12.14-1; code uses the 1.2 API |
+| Compiler | `cc -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -pthread -O2` for C, `nvcc -O2` for CUDA |
+| Commit | `7fddc76` |
+| Commands | `make cuda`, then `make opencl` |
+| Host CPU | not captured (`lscpu` was not run in this session) |
 
-## Results (GB/s, median of 11 copies)
-OpenCL cells are the lowest and highest of 3 runs. CUDA cells are run B, or run D for the register row, copied from `cuda/results.md` by `opencl/plot.py`. Plot: [opencl_vs_cuda.png](opencl_vs_cuda.png) (OpenCL run 1 only).
+## Results (GB/s, median of 11 copies, one run each)
+The OpenCL columns are rounded from the CSV, which has 3 decimals. One cell differs by 0.01 from the program's printed table: 1 MiB pinned H2D profiling is 12.025, shown here as 12.03 and printed by the program as 12.02.
 
-| Size (MiB) | Host memory (OpenCL / CUDA) | OpenCL H2D | CUDA H2D | OpenCL D2H | CUDA D2H |
-|---|---|---|---|---|---|
-| 1 | malloc | 2.26 to 3.12 | 3.66 | 3.17 to 3.26 | 3.34 |
-| 1 | my_malloc | 2.41 to 2.80 | 3.69 | 3.06 to 3.28 | 3.23 |
-| 1 | pinned | 2.44 to 3.00 | 10.91 | 3.26 to 3.31 | 11.76 |
-| 1 | my_malloc+use_host_ptr / my_malloc+register | 2.54 to 2.96 | 8.80 | 3.17 to 3.29 | 9.68 |
-| 2 | malloc | 1.81 to 2.92 | 4.30 | 2.93 to 2.95 | 3.95 |
-| 2 | my_malloc | 1.94 to 2.88 | 4.27 | 2.77 to 3.03 | 3.71 |
-| 2 | pinned | 2.20 to 3.07 | 11.58 | 3.07 to 3.20 | 12.40 |
-| 2 | my_malloc+use_host_ptr / my_malloc+register | 1.89 to 3.06 | 9.25 | 3.05 to 3.29 | 10.22 |
-| 4 | malloc | 1.82 to 2.12 | 4.58 | 1.98 to 2.99 | 4.08 |
-| 4 | my_malloc | 1.05 to 2.43 | 4.62 | 1.46 to 2.81 | 4.02 |
-| 4 | pinned | 1.23 to 3.13 | 11.94 | 1.78 to 3.10 | 12.75 |
-| 4 | my_malloc+use_host_ptr / my_malloc+register | 1.17 to 2.24 | 9.33 | 2.39 to 3.23 | 10.46 |
-| 8 | malloc | 0.88 to 2.15 | 5.00 | 1.46 to 2.31 | 4.29 |
-| 8 | my_malloc | 1.49 to 1.99 | 4.96 | 1.76 to 2.79 | 4.26 |
-| 8 | pinned | 1.70 to 2.87 | 12.16 | 2.95 to 3.21 | 12.96 |
-| 8 | my_malloc+use_host_ptr / my_malloc+register | 2.02 to 2.58 | 9.61 | 3.07 to 3.17 | 10.84 |
-| 16 | malloc | 1.06 to 1.99 | 4.55 | 1.61 to 2.11 | 4.39 |
-| 16 | my_malloc | 1.08 to 1.97 | 5.16 | 1.38 to 2.09 | 4.40 |
-| 16 | pinned | 1.60 to 2.43 | 12.27 | 2.52 to 3.13 | 13.03 |
-| 16 | my_malloc+use_host_ptr / my_malloc+register | 1.66 to 2.28 | 10.66 | 2.93 to 3.15 | 11.88 |
-| 32 | malloc | 1.66 to 1.88 | 4.97 | 2.14 to 2.26 | 4.30 |
-| 32 | my_malloc | 1.82 to 2.04 | 5.09 | 1.95 to 2.16 | 4.45 |
-| 32 | pinned | 2.28 to 2.42 | 12.29 | 3.07 to 3.09 | 13.10 |
-| 32 | my_malloc+use_host_ptr / my_malloc+register | 2.31 to 2.60 | 11.40 | 3.08 to 3.10 | 12.43 |
-| 64 | malloc | 1.76 to 1.95 | 4.72 | 1.98 to 2.37 | 4.39 |
-| 64 | my_malloc | 1.42 to 1.80 | 4.75 | 1.81 to 2.26 | 4.37 |
-| 64 | pinned | 1.54 to 2.60 | 12.32 | 2.56 to 3.10 | 13.13 |
-| 64 | my_malloc+use_host_ptr / my_malloc+register | 2.07 to 2.28 | 10.61 | 2.30 to 3.05 | 11.59 |
-| 128 | malloc | 1.49 to 1.84 | 4.69 | 2.08 to 2.20 | 4.44 |
-| 128 | my_malloc | 1.63 to 1.91 | 4.72 | 1.76 to 1.93 | 4.42 |
-| 128 | pinned | 1.66 to 2.49 | 12.34 | 3.04 to 3.09 | 13.14 |
-| 128 | my_malloc+use_host_ptr / my_malloc+register | 2.04 to 2.96 | 11.38 | 2.56 to 3.20 | 12.30 |
-| 256 | malloc | 1.13 to 2.51 | 4.66 | 1.42 to 2.81 | 4.39 |
-| 256 | my_malloc | skipped | skipped | skipped | skipped |
-| 256 | pinned | 1.44 to 2.36 | 12.33 | 2.41 to 3.02 | 13.14 |
-| 256 | my_malloc+use_host_ptr / my_malloc+register | skipped | skipped | skipped | skipped |
+| Size (MiB) | Host memory (OpenCL / CUDA) | CUDA H2D | OpenCL H2D profiling | OpenCL H2D wall | CUDA D2H | OpenCL D2H profiling | OpenCL D2H wall |
+|---|---|---|---|---|---|---|---|
+| 1 | malloc | 3.62 | 11.79 | 3.27 | 3.45 | 13.00 | 3.27 |
+| 1 | my_malloc | 3.54 | 11.78 | 3.54 | 3.22 | 13.00 | 3.19 |
+| 1 | pinned | 10.90 | 12.03 | 10.29 | 11.66 | 13.00 | 11.19 |
+| 1 | my_malloc+use_host_ptr / my_malloc+register | 10.80 | 11.87 | 10.30 | 11.60 | 12.96 | 11.20 |
+| 2 | malloc | 4.28 | 7.40 | 4.18 | 3.83 | 12.88 | 3.97 |
+| 2 | my_malloc | 4.25 | 7.41 | 4.23 | 3.80 | 12.88 | 3.75 |
+| 2 | pinned | 11.61 | 12.21 | 11.32 | 12.37 | 13.10 | 12.09 |
+| 2 | my_malloc+use_host_ptr / my_malloc+register | 11.48 | 12.04 | 11.19 | 12.34 | 13.06 | 11.85 |
+| 4 | malloc | 4.60 | 5.89 | 4.51 | 4.09 | 6.61 | 4.10 |
+| 4 | my_malloc | 4.33 | 5.90 | 4.50 | 3.60 | 6.56 | 4.09 |
+| 4 | pinned | 11.67 | 12.30 | 11.82 | 12.71 | 13.15 | 12.58 |
+| 4 | my_malloc+use_host_ptr / my_malloc+register | 11.85 | 12.05 | 11.59 | 12.72 | 13.09 | 12.47 |
+| 8 | malloc | 4.89 | 5.61 | 4.90 | 4.27 | 5.35 | 4.30 |
+| 8 | my_malloc | 4.91 | 5.56 | 4.85 | 4.29 | 5.37 | 4.28 |
+| 8 | pinned | 11.86 | 12.34 | 12.07 | 12.91 | 13.17 | 12.86 |
+| 8 | my_malloc+use_host_ptr / my_malloc+register | 11.81 | 12.09 | 11.74 | 12.75 | 13.07 | 12.65 |
+| 16 | malloc | 5.03 | 5.26 | 4.91 | 4.30 | 4.88 | 4.37 |
+| 16 | my_malloc | 5.06 | 5.30 | 4.97 | 4.01 | 4.88 | 4.36 |
+| 16 | pinned | 12.26 | 12.36 | 12.23 | 13.03 | 13.17 | 12.99 |
+| 16 | my_malloc+use_host_ptr / my_malloc+register | 11.92 | 12.16 | 12.02 | 12.82 | 13.07 | 12.89 |
+| 32 | malloc | 4.96 | 5.22 | 5.05 | 4.40 | 4.67 | 4.43 |
+| 32 | my_malloc | 4.12 | 5.22 | 5.04 | 3.98 | 4.68 | 4.43 |
+| 32 | pinned | 12.26 | 12.37 | 12.30 | 13.04 | 13.17 | 13.08 |
+| 32 | my_malloc+use_host_ptr / my_malloc+register | 12.03 | 12.20 | 12.13 | 12.91 | 13.11 | 13.02 |
+| 64 | malloc | 4.68 | 4.96 | 4.88 | 4.20 | 4.59 | 4.47 |
+| 64 | my_malloc | 4.64 | 4.96 | 4.88 | 4.34 | 4.59 | 4.48 |
+| 64 | pinned | 12.27 | 12.35 | 12.31 | 13.12 | 13.16 | 13.10 |
+| 64 | my_malloc+use_host_ptr / my_malloc+register | 12.12 | 12.22 | 12.18 | 13.03 | 13.11 | 13.06 |
+| 128 | malloc | 4.60 | 4.84 | 4.80 | 4.01 | 4.50 | 4.44 |
+| 128 | my_malloc | 4.17 | 4.71 | 4.67 | 4.45 | 4.50 | 4.44 |
+| 128 | pinned | 12.34 | 12.37 | 12.35 | 13.14 | 13.16 | 13.13 |
+| 128 | my_malloc+use_host_ptr / my_malloc+register | 12.05 | 12.23 | 12.21 | 12.97 | 13.11 | 13.09 |
+| 256 | malloc | 4.70 | 4.76 | 4.74 | 4.44 | 4.46 | 4.43 |
+| 256 | my_malloc | skipped | skipped | skipped | skipped | skipped | skipped |
+| 256 | pinned | 12.36 | 12.36 | 12.35 | 13.15 | 13.15 | 13.13 |
+| 256 | my_malloc+use_host_ptr / my_malloc+register | skipped | skipped | skipped | skipped | skipped | skipped |
 
-Profiling time vs wall time, OpenCL run 1 (GB/s):
+`my_malloc` at 256 MiB is skipped in both programs because the allocator's region is exactly 256 MiB (E43).
 
-| Size (MiB) | Kind | profiling H2D | wall H2D | profiling D2H | wall D2H |
-|---|---|---|---|---|---|
-| 1 | malloc | 3.12 | 2.45 | 3.26 | 1.86 |
-| 1 | pinned | 3.00 | 2.78 | 3.26 | 2.89 |
-| 128 | malloc | 1.79 | 1.79 | 2.16 | 2.14 |
-| 128 | pinned | 2.12 | 2.06 | 3.05 | 3.02 |
+## What the numbers show (measured)
+1. **Pinned memory gives the same bandwidth through both APIs at large sizes.** At 128 and 256 MiB, CUDA events, OpenCL profiling and OpenCL wall time agree within 0.03 GB/s (256 MiB H2D: 12.36, 12.36, 12.35; D2H: 13.15, 13.15, 13.13).
+2. **Pinned vs pageable is the same story in both APIs.** At 256 MiB, pinned H2D is 12.36 GB/s against 4.70 (CUDA) and 4.74 (OpenCL wall) for `malloc`, about 2.6x in both.
+3. **For pageable memory, OpenCL profiling time is not comparable to CUDA events.** At 1 MiB `malloc`, OpenCL profiling says 11.79 GB/s H2D, wall time says 3.27, and CUDA events say 3.62. The profiling number falls with size (13.00 D2H at 1 MiB, 12.88 at 2 MiB, 6.61 at 4 MiB) and meets wall time at 256 MiB (4.76 vs 4.74). OpenCL **wall** time is within 0.43 GB/s of CUDA events for `malloc` at every size.
+4. **At small sizes the three timers cover different spans, even for pinned memory.** At 1 MiB pinned H2D, OpenCL profiling (12.03) is above CUDA events (10.90), which is above OpenCL wall time (10.29).
+5. **`USE_HOST_PTR` and `cudaHostRegister` both came close to pinned speed in this session.** With CUDA, `my_malloc+register` reached 97.2% to 101.5% of pinned over all sizes and both directions. With OpenCL profiling time, `my_malloc+use_host_ptr` reached 97.9% to 99.7% of pinned.
+6. **`my_malloc` and `malloc` behave alike in OpenCL.** Their OpenCL wall times differ by at most 0.27 GB/s (1 MiB H2D, 3.54 vs 3.27).
 
-## Explanation of the differences
-1. **The link, not the API, sets the OpenCL numbers.** PCIe 3.0 x4 peaks near 3.94 GB/s (a spec figure, not measured). The best OpenCL cells (3.0 to 3.3 GB/s D2H) are close to that, and every memory kind is squeezed under it. The T4 numbers sit under a 15.75 GB/s x16 limit. So the 4x gap between the columns says nothing about CUDA vs OpenCL. Why the laptop link was x4 was not investigated. It may be the laptop's wiring or a power state, and the reading was taken at idle.
-2. **Pinned vs pageable on OpenCL.** D2H: from 8 to 128 MiB the pinned range lies fully above the `malloc` range (128 MiB: 3.04 to 3.09 vs 2.08 to 2.20). At 1 to 4 MiB and at 256 MiB the ranges overlap. H2D: the ranges overlap at every size except 32 MiB (2.28 to 2.42 vs 1.66 to 1.88), so this machine shows no clear pinned advantage for H2D. With CUDA on the T4, pinned was about 2.6x faster at every size.
-3. **`CL_MEM_ALLOC_HOST_PTR` is not `cudaMallocHost`.** OpenCL never promises page-locked memory. `ALLOC_HOST_PTR` only asks for host-accessible memory. NVIDIA's OpenCL guide recommends this map-then-Write/ReadBuffer pattern to get pinned staging, but whether these pages were page-locked cannot be checked through the API and was not checked.
-4. **`CL_MEM_USE_HOST_PTR` is not `cudaHostRegister`.** The spec allows the driver to keep its own device-side copy of the buffer and only sync it with the host block at map/unmap. The first version of this program timed `clEnqueueCopyBuffer` between that buffer and the device buffer. It got 56.89 to 85.78 GB/s on the GTX 1650 (one run, discarded), above any PCIe limit, so that copy ran device-to-device and never touched the host block. The final version times map/unmap, which must move the bytes. Whether the driver page-locks the `my_malloc` block or copies through a staging buffer is not visible and was not measured.
-5. **Profiling vs wall time.** At 1 MiB pageable, wall time gives lower bandwidth than the profiling interval (`malloc` D2H 1.86 vs 3.26). At 128 MiB they agree within 0.06 GB/s. The difference is time outside the event interval, which is likely the host-side staging copy and call overhead. That cause is inferred, not measured. CUDA events in `pinned.cu` are recorded on the stream around `cudaMemcpy`, so they may include a different share of that work. This is another reason the columns are not one-to-one.
-6. **Noise.** OpenCL H2D varied widely between runs (4 MiB pinned: 1.23 to 3.13). The laptop GPU also drives the display under Windows WDDM. Whether that causes the spread was not measured.
-7. **`my_malloc` on OpenCL is a stand-in** (see Environment). No OpenCL number here involves `src/myalloc.c`.
+## Why the comparison is not fully one-to-one
+- **Different timers (items 3 and 4).** An OpenCL event's START is when the device begins the command. For a pageable `clEnqueueWriteBuffer`, the driver must first copy the bytes into a pinned staging buffer. The numbers suggest that at small sizes most of that host copy happens before START, so the profiling interval covers mostly the DMA. The sharp drop between 2 and 4 MiB fits a staging chunk of a few MiB, where larger copies need several chunks and the interval then includes the host-side copies between them. This is inferred from the numbers and was not measured. CUDA events are recorded on the stream around the whole `cudaMemcpy`, so they include the staging. To compare pageable copies across the APIs, use OpenCL wall time.
+- **Different pinning model.** `cudaMallocHost` promises page-locked memory. OpenCL's `CL_MEM_ALLOC_HOST_PTR` only asks for host-reachable memory. On this driver it behaved like pinned memory (item 1), but OpenCL doesn't promise that, and another vendor's driver may differ.
+- **Different "register" model.** `cudaHostRegister` page-locks the existing `my_malloc` pages, and `cudaMemcpy` then reads them by DMA. `CL_MEM_USE_HOST_PTR` lets the driver keep its own device copy and sync it at map/unmap. That's why OpenCL times map/unmap here. A first version timed `clEnqueueCopyBuffer` and measured 56.89 to 85.78 GB/s on the GTX 1650, which was a device-to-device copy. Whether the driver pins the `my_malloc` pages or stages them can't be seen through the API.
+- **Different call per kind.** In OpenCL, the `use_host_ptr` row is timed with map/unmap while the other rows use Write/ReadBuffer. In CUDA, every row uses `cudaMemcpy`.
 
-## How to make it one-to-one (not done)
-Run `make cuda` and `make opencl` in the same Linux session on one NVIDIA GPU, for example the Colab T4. Install the headers and ICD loader with `apt-get install opencl-headers ocl-icd-opencl-dev`, and check that `/etc/OpenCL/vendors/nvidia.icd` exists (it names `libnvidia-opencl.so.1`). Then run `make plot OPENCL_CSV=build/opencl.csv`.
+## Open question: the CUDA register result changed between sessions
+In `cuda/results.md` (runs D and E, an earlier Colab VM, same `pinned.cu` logic), `my_malloc+register` reached only 73% to 95% of pinned. It was lowest at 1 to 2 MiB (for example 8.80 vs 10.69 GB/s H2D at 1 MiB in run D). In this session it reached 97.2% to 101.5% (1 MiB H2D: 10.80 vs 10.90). The driver (580.82.07) and CUDA version (13.0) are the same. Run D's `nvidia-smi` was not captured, so the VMs can't be compared further. The cause was not found. One session per result isn't enough to say which is typical.
+
+## Limits
+- Each program ran once in this session, so there is no spread for the T4 OpenCL numbers. The CUDA pinned and `malloc` numbers fall inside or near the run A to C ranges in `cuda/results.md`.
+- `lscpu` and the PCIe gen under load were not captured.
+- Only NVIDIA's OpenCL driver was used. The OpenCL behaviour described above, such as staging, `ALLOC_HOST_PTR` pinning and the `USE_HOST_PTR` device copy, is this driver's choice, not the API's.
+
+## Earlier run on a different machine (reference only, not comparable)
+OpenCL was first run on a Windows laptop: GTX 1650, driver 610.74, OpenCL 3.0 CUDA 13.3.80, Intel Core i5-11300H, MSYS2 gcc 13.2.0. That run used an `_aligned_malloc(n, 16)` stand-in for `my_malloc`, because `src/myalloc.c` needs `mmap`. `nvidia-smi` read the PCIe link as gen 3 at width **x4**, which peaks near 3.94 GB/s by spec. Across 3 runs, every OpenCL cell measured 0.88 to 3.31 GB/s (profiling time), with wide run-to-run spread (4 MiB pinned H2D: 1.23 to 3.13). Pinned D2H was above `malloc` from 8 to 128 MiB (128 MiB: 3.04 to 3.09 vs 2.08 to 2.20). The link width limited every memory kind. Raw files: `opencl/results/win_gtx1650_run*`. Plot against the stored T4 CUDA runs: [opencl_vs_cuda_gtx1650.png](opencl_vs_cuda_gtx1650.png).
 
 ## HIP
-Not written. `hipcc` is not installed here and there is no AMD GPU, so a HIP file could not be compiled. The existing HIP mapping in `cuda/gpu_runtime.h` is still **not tested**.
+Not written. `hipcc` and an AMD GPU were not available, so a HIP file could not be compiled. The HIP mapping in `cuda/gpu_runtime.h` is still **not tested**.

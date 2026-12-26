@@ -22,7 +22,7 @@ The design is deliberately simple. It uses one region, one list and one lock, so
   * One global `pthread_mutex_t`. Each public function locks once and calls an `*_unlocked` helper.
   * `my_heap_check()` checks 9 numbered invariants. `my_heap_dump()` prints every block and the free list.
   * A CUDA program compares host-to-device and device-to-host bandwidth from `malloc`, `my_malloc`, `my_malloc` + `cudaHostRegister`, and pinned memory.
-  * An OpenCL 1.2 program measures the same kinds, with `CL_MEM_ALLOC_HOST_PTR` for pinned and `CL_MEM_USE_HOST_PTR` for the registered case. So far it has run on a different GPU than the CUDA program.
+  * An OpenCL 1.2 program measures the same kinds, with `CL_MEM_ALLOC_HOST_PTR` for pinned and `CL_MEM_USE_HOST_PTR` for the registered case. It was compared with the CUDA program on the same T4.
 
 Design details: [ARCHITECTURE.md](ARCHITECTURE.md). Decisions and rejected alternatives: [DESIGN.md](DESIGN.md).
 
@@ -132,7 +132,7 @@ Numbers are copied from [bench/results.md](bench/results.md), [cuda/results.md](
 | 256 MiB | pinned | 12.33 to 12.35 | 13.14 to 13.15 |
 
 * Pinned memory was faster than both pageable kinds at every size in every run. At 256 MiB it was about 2.6x to 2.7x faster for H2D and 3.0x faster for D2H. `my_malloc` and `malloc` were in the same range.
-* **`cudaHostRegister` stretch (runs D and E):** each `my_malloc` buffer was registered on its own, not the whole region. Registered buffers reached 73% to 93% of pinned H2D and 73% to 95% of pinned D2H. At 128 MiB, H2D was 11.38 GB/s registered vs 4.67 GB/s plain `my_malloc` (run D). They did not fully reach pinned speed, and the reason was not measured.
+* **`cudaHostRegister` stretch (runs D and E):** each `my_malloc` buffer was registered on its own, not the whole region. Registered buffers reached 73% to 93% of pinned H2D and 73% to 95% of pinned D2H. At 128 MiB, H2D was 11.38 GB/s registered vs 4.67 GB/s plain `my_malloc` (run D). They did not fully reach pinned speed, and the reason was not measured. A later Colab session (the OpenCL comparison below, same driver and CUDA version) measured 97.2% to 101.5%. The cause of the difference between sessions is not known.
 * Not measured: why pageable memory is slower. The driver's staging copy is the expected cause.
 
 ### CUDA to HIP (ROCm) mapping
@@ -149,12 +149,21 @@ Every runtime call goes through [cuda/gpu_runtime.h](cuda/gpu_runtime.h). Buildi
 | `nvcc` | `hipcc` |
 
 **HIP status: not tested.** The HIP path has never been compiled or run on AMD hardware.
-### OpenCL version (`make opencl`)
-* **Testbed:** NVIDIA GeForce GTX 1650 laptop GPU, driver 610.74, OpenCL platform "OpenCL 3.0 CUDA 13.3.80" (1.2 API used), PCIe gen 3 at width x4 (`nvidia-smi`, read at idle), Intel Core i5-11300H, Windows, MSYS2 gcc 13.2.0 `-O2`. Three runs.
-* **Method:** same as the CUDA program: sizes 1 to 256 MiB, 1 warm-up copy, median of 11, timed with `clGetEventProfilingInfo`.
-* **Not comparable with the CUDA table:** this machine has a different GPU and a PCIe x4 link (about 3.94 GB/s peak by spec, not measured). Every kind measured 0.88 to 3.31 GB/s. The `my_malloc` rows used a 16-byte-aligned `_aligned_malloc` stand-in, because `src/myalloc.c` needs `mmap` and does not build on Windows.
-* Measured D2H at 128 MiB: pinned 3.04 to 3.09 GB/s, `malloc` 2.08 to 2.20 GB/s. For H2D, the pinned and `malloc` ranges overlap at every size except 32 MiB.
-* Full table, environment and the reasons the APIs differ (`ALLOC_HOST_PTR` is not guaranteed to be pinned, and `USE_HOST_PTR` may keep a device copy): [docs/opencl_vs_cuda.md](docs/opencl_vs_cuda.md). No HIP version was written: `hipcc` and an AMD GPU were not available.
+### OpenCL vs CUDA on the same GPU (`make cuda`, then `make opencl`)
+* **Testbed:** one Google Colab session, Tesla T4, driver 580.82.07, CUDA 13.0, OpenCL platform "OpenCL 3.0 CUDA 13.0.84" (the code uses the 1.2 API), commit `7fddc76`. Each program ran once.
+* **Method:** the same in both programs: sizes 1 to 256 MiB, 1 warm-up copy, median of 11. OpenCL is timed two ways, with `clGetEventProfilingInfo` and with wall time around the blocking call. OpenCL pinned is `CL_MEM_ALLOC_HOST_PTR`, and the registered case is `CL_MEM_USE_HOST_PTR` on a `my_malloc` block.
+
+| Size | Host memory | CUDA H2D | OpenCL H2D (profiling / wall) | CUDA D2H | OpenCL D2H (profiling / wall) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 MiB | malloc | 3.62 | 11.79 / 3.27 | 3.45 | 13.00 / 3.27 |
+| 1 MiB | pinned | 10.90 | 12.03 / 10.29 | 11.66 | 13.00 / 11.19 |
+| 256 MiB | malloc | 4.70 | 4.76 / 4.74 | 4.44 | 4.46 / 4.43 |
+| 256 MiB | pinned | 12.36 | 12.36 / 12.35 | 13.15 | 13.15 / 13.13 |
+
+* Pinned memory gave the same bandwidth through both APIs at 128 and 256 MiB, within 0.03 GB/s.
+* For pageable memory, OpenCL profiling time is not comparable to CUDA events. At 1 MiB it reads 11.79 GB/s while wall time reads 3.27. OpenCL wall time is within 0.43 GB/s of CUDA events for `malloc` at every size. The likely reason is that the event interval leaves out the driver's host-side staging copy; this is inferred, not measured.
+* `my_malloc` + `CL_MEM_USE_HOST_PTR` reached 97.9% to 99.7% of OpenCL pinned. In the same session, `my_malloc` + `cudaHostRegister` reached 97.2% to 101.5% of CUDA pinned.
+* Full table, environment, and why the APIs are not one-to-one: [docs/opencl_vs_cuda.md](docs/opencl_vs_cuda.md). An earlier OpenCL run on a GTX 1650 laptop (PCIe x4, `my_malloc` stand-in) is kept there for reference only. No HIP version was written: `hipcc` and an AMD GPU were not available.
 
 ---
 
@@ -199,7 +208,7 @@ make bench-lockstat                         # instrumented build: lock calls, co
 make cuda                                   # needs nvcc and an NVIDIA GPU
 make cuda NVCC_EXTRA=-DBREAK_NO_WARMUP      # break-it build, prints a BROKEN BUILD banner
 make opencl                                 # OpenCL version; writes build/opencl.csv
-make plot OPENCL_CSV=build/opencl.csv       # CUDA (from cuda/results.md) vs OpenCL plot
+make plot CUDA_SRC=build/cuda.txt OPENCL_CSV=build/opencl.csv   # saved pinned output vs OpenCL CSV
 ```
 In gdb: `call my_heap_dump(stderr)`.
 
@@ -274,7 +283,7 @@ Known limitations:
 * ASan and Valgrind cannot see bugs inside the region (see Testing).
 * A passing stress test covers only the interleavings that ran, and TSan reports races only on paths that executed.
 * Benchmark results come from one WSL2 VM and one execution. CUDA results come from Colab T4 VMs only. The HIP path is not tested.
-* OpenCL results come from one Windows laptop (GTX 1650, PCIe x4), not the CUDA machine, and use a stand-in for `my_malloc`. The Linux `make opencl` target has been compiled (WSL, gcc 13.3.0) but not linked or run.
+* The same-GPU OpenCL vs CUDA comparison is one run of each program in one Colab session. OpenCL behaviour such as staging, pinning of `ALLOC_HOST_PTR` and the `USE_HOST_PTR` device copy was seen on NVIDIA's driver only.
 
 Future work:
 * [ ] ASan poisoning of free blocks, so ASan can see use-after-free inside the region
@@ -283,7 +292,7 @@ Future work:
 * [ ] Grow `my_realloc` of the last block into `top`
 * [ ] Add a "no free block next to `top`" checker rule
 * [ ] Compile and run the HIP path on AMD hardware
-* [ ] Run `make cuda` and `make opencl` on the same GPU for a one-to-one comparison
+* [ ] Repeat the same-GPU OpenCL vs CUDA runs to get a spread, and run OpenCL on a non-NVIDIA driver
 
 ---
 

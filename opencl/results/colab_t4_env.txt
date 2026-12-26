@@ -1,0 +1,21 @@
+Colab session, same VM for make cuda and make opencl (output pasted by the owner, verbatim)
+
+Sat Dec 26 03:56:01 2026
+NVIDIA-SMI 580.82.07              Driver Version: 580.82.07      CUDA Version: 13.0
+GPU 0: Tesla T4, Bus-Id 00000000:00:04.0, 40C, P8, 9W / 70W, 0MiB / 15360MiB, 0% util
+name, driver_version, pcie.link.gen.current, pcie.link.width.current
+Tesla T4, 580.82.07, 1, 16
+Cuda compilation tools, release 13.0, V13.0.88
+Build cuda_13.0.r13.0/compiler.36424714_0
+Sat Dec 26 03:56:01 AM UTC 2026
+7fddc76 docs(opencl): record GTX 1650 runs and CUDA comparison
+opencl-headers 3.0~2023.12.14-1 (apt)
+clinfo -l (before and after the ICD step):
+Platform #0: NVIDIA CUDA
+ `-- Device #0: Tesla T4
+found: /usr/lib64-nvidia/libnvidia-opencl.so.580.82.07
+(the platform was already registered, so no nvidia.icd was written)
+
+Note: the nvidia-smi line was read at idle (P8). The PCIe gen reading of 1 is
+the idle power state; it was not read during a copy.
+lscpu was not in the pasted output.

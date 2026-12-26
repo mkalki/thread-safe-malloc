@@ -1,0 +1,46 @@
+cc -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -pthread -Iinclude -O2 opencl/bandwidth.c src/myalloc.c -lOpenCL -o build/bandwidth
+./build/bandwidth build/opencl.csv
+Platform: NVIDIA CUDA (OpenCL 3.0 CUDA 13.0.84)
+GPU: Tesla T4 (NVIDIA Corporation)
+Driver version: 580.82.07, device version: OpenCL 3.0 CUDA
+Global memory: 14912 MiB, max single allocation: 3728 MiB, base address alignment: 4096 bits
+Timed copies per cell: 11 (median), plus 1 warm-up copy
+
+| Size (MiB) | Host memory | H2D GB/s | D2H GB/s |
+|---|---|---|---|
+| 1 | malloc | 11.79 | 13.00 |
+| 1 | my_malloc | 11.78 | 13.00 |
+| 1 | pinned | 12.02 | 13.00 |
+| 1 | my_malloc+use_host_ptr | 11.87 | 12.96 |
+| 2 | malloc | 7.40 | 12.88 |
+| 2 | my_malloc | 7.41 | 12.88 |
+| 2 | pinned | 12.21 | 13.10 |
+| 2 | my_malloc+use_host_ptr | 12.04 | 13.06 |
+| 4 | malloc | 5.89 | 6.61 |
+| 4 | my_malloc | 5.90 | 6.56 |
+| 4 | pinned | 12.30 | 13.15 |
+| 4 | my_malloc+use_host_ptr | 12.05 | 13.09 |
+| 8 | malloc | 5.61 | 5.35 |
+| 8 | my_malloc | 5.56 | 5.37 |
+| 8 | pinned | 12.34 | 13.17 |
+| 8 | my_malloc+use_host_ptr | 12.09 | 13.07 |
+| 16 | malloc | 5.26 | 4.87 |
+| 16 | my_malloc | 5.30 | 4.88 |
+| 16 | pinned | 12.36 | 13.17 |
+| 16 | my_malloc+use_host_ptr | 12.16 | 13.08 |
+| 32 | malloc | 5.22 | 4.67 |
+| 32 | my_malloc | 5.22 | 4.68 |
+| 32 | pinned | 12.37 | 13.17 |
+| 32 | my_malloc+use_host_ptr | 12.20 | 13.11 |
+| 64 | malloc | 4.96 | 4.59 |
+| 64 | my_malloc | 4.96 | 4.60 |
+| 64 | pinned | 12.35 | 13.16 |
+| 64 | my_malloc+use_host_ptr | 12.22 | 13.11 |
+| 128 | malloc | 4.84 | 4.50 |
+| 128 | my_malloc | 4.71 | 4.50 |
+| 128 | pinned | 12.37 | 13.16 |
+| 128 | my_malloc+use_host_ptr | 12.23 | 13.11 |
+| 256 | malloc | 4.76 | 4.46 |
+| 256 | my_malloc | skipped (host allocation failed) | skipped |
+| 256 | pinned | 12.36 | 13.15 |
+| 256 | my_malloc+use_host_ptr | skipped (host allocation failed) | skipped |
