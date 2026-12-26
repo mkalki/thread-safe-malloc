@@ -192,10 +192,49 @@ static void print_machine(int ncpu) {
     printf("- glibc: %s\n", gnu_get_libc_version());
 }
 
-int main(void) {
+/*
+ * Single mode: ./bench <glibc|my_malloc> <threads>. Same warm-up and RUNS timed
+ * runs as one row of the table, for one allocator and one thread count, so a
+ * tool that measures the whole process (strace -c, perf stat, the lock-wait
+ * build) sees only that pair. Throughput printed here is NOT used under strace,
+ * which slows every system call.
+ */
+static int run_single(const char *which, const char *threads, int ncpu) {
+    const struct api *api = strcmp(which, "glibc") == 0       ? &glibc_api
+                            : strcmp(which, "my_malloc") == 0 ? &my_api
+                                                              : NULL;
+    int n = atoi(threads);
+    if (!api || n < 1 || n > MAX_THREADS || n > ncpu) {
+        fprintf(stderr, "usage: bench [glibc|my_malloc <1..%d>]\n", MAX_THREADS);
+        return 2;
+    }
+    long failed = 0, bad = 0;
+    double t[RUNS];
+    /* warm-up result is not part of the median; its time is printed so a
+     * whole-process measurement (which also sees the warm-up) has a denominator. */
+    double warmup_s = run_once(api, n, &failed, &bad);
+    double timed_total = 0.0;
+    for (int r = 0; r < RUNS; r++) {
+        t[r] = run_once(api, n, &failed, &bad);
+        timed_total += t[r];
+    }
+    double ops = (double)n * OPS_PER_THREAD / 1e6;
+    int heap_status = api == &my_api ? my_heap_check() : 0;
+    printf("single: %s threads=%d median_mops=%.2f warmup_s=%.3f timed_s=%.3f all_s=%.3f failed=%ld bad=%ld heap_check=%d\n",
+           api->name, n, ops / median(t), warmup_s, timed_total, warmup_s + timed_total, failed, bad,
+           heap_status);
+    return (failed || bad || heap_status) ? 1 : 0;
+}
+
+int main(int argc, char **argv) {
     cpu_set_t set;
     int ncpu = 1;
     if (sched_getaffinity(0, sizeof set, &set) == 0) ncpu = CPU_COUNT(&set);
+    if (argc == 3) return run_single(argv[1], argv[2], ncpu);
+    if (argc != 1) {
+        fprintf(stderr, "usage: bench [glibc|my_malloc <threads>]\n");
+        return 2;
+    }
 
     printf("# Benchmark: my_malloc vs glibc malloc\n\n");
     print_machine(ncpu);
