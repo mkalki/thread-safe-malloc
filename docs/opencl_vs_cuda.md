@@ -72,7 +72,7 @@ The OpenCL columns are rounded from the CSV, which has 3 decimals. One cell diff
 | 256 | pinned | 12.36 | 12.36 | 12.35 | 13.15 | 13.15 | 13.13 |
 | 256 | my_malloc+use_host_ptr / my_malloc+register | skipped | skipped | skipped | skipped | skipped | skipped |
 
-`my_malloc` at 256 MiB is skipped in both programs because the allocator's region is exactly 256 MiB (E43).
+`my_malloc` at 256 MiB is skipped in both programs because the allocator's region is exactly 256 MiB (E43). These runs predate the change that gives requests larger than the region their own `mmap` (E47); a new run would fill those cells.
 
 ## What the numbers show (measured)
 1. **Pinned memory gives the same bandwidth through both APIs at large sizes.** At 128 and 256 MiB, CUDA events, OpenCL profiling and OpenCL wall time agree within 0.03 GB/s (256 MiB H2D: 12.36, 12.36, 12.35; D2H: 13.15, 13.15, 13.13).
