@@ -1,6 +1,6 @@
 # Thread-Safe Memory Allocator
 
-> A first-fit, boundary-tag `malloc`/`free`/`realloc`/`calloc` in C11 for Linux x86-64. It serves 16-byte aligned blocks from one private `mmap` region under one global mutex, and checks the whole heap after every test operation. A CUDA experiment measures how pageable and pinned host memory change PCIe copy bandwidth. The main goal is correctness and explainability; speed is not a goal.
+> A first-fit, boundary-tag `malloc`/`free`/`realloc`/`calloc` in C11 for Linux x86-64. It serves 16-byte aligned blocks from one private `mmap` region under one global mutex, and checks the whole heap after every test operation. A CUDA experiment and an OpenCL version of it measure how pageable and pinned host memory change PCIe copy bandwidth. The main goal is correctness and explainability; speed is not a goal.
 
 [![CI](https://github.com/mkalki/thread-safe-malloc/actions/workflows/ci.yml/badge.svg)](https://github.com/mkalki/thread-safe-malloc/actions/workflows/ci.yml)
 [![Language](https://img.shields.io/badge/language-C11-blue)](https://en.cppreference.com/w/c/11)
@@ -13,7 +13,7 @@
 The project shows how a heap works inside: alignment, block headers, a free list, splitting, coalescing and locking. Every function is short enough to explain without notes.
 The design is deliberately simple. It uses one region, one list and one lock, so each part can be reasoned about and tested. Speed is not the aim.
 
-* **Target Environment:** Linux x86-64, C11, gcc 13.3.0, glibc 2.39, tested on Ubuntu 24.04 under WSL2. The CUDA experiment ran on Google Colab Tesla T4 GPUs (driver 580.82.07, CUDA 13.0).
+* **Target Environment:** Linux x86-64, C11, gcc 13.3.0, glibc 2.39, tested on Ubuntu 24.04 under WSL2. The CUDA experiment ran on Google Colab Tesla T4 GPUs (driver 580.82.07, CUDA 13.0). The OpenCL version ran on a Colab T4 in the same session as one CUDA run (NVIDIA OpenCL 3.0 platform, 1.2 API), and earlier on a GTX 1650 laptop under Windows.
 * **Core Capabilities:**
   * 16-byte aligned allocations from one lazily committed 256 MiB `mmap` region, separate from glibc's heap.
   * An explicit, doubly linked LIFO free list with first fit. A block is split when the remainder is at least 32 bytes.
@@ -149,6 +149,7 @@ Every runtime call goes through [cuda/gpu_runtime.h](cuda/gpu_runtime.h). Buildi
 | `nvcc` | `hipcc` |
 
 **HIP status: not tested.** The HIP path has never been compiled or run on AMD hardware.
+
 ### OpenCL vs CUDA on the same GPU (`make cuda`, then `make opencl`)
 * **Testbed:** one Google Colab session, Tesla T4, driver 580.82.07, CUDA 13.0, OpenCL platform "OpenCL 3.0 CUDA 13.0.84" (the code uses the 1.2 API), commit `7fddc76`. Each program ran once.
 * **Method:** the same in both programs: sizes 1 to 256 MiB, 1 warm-up copy, median of 11. OpenCL is timed two ways, with `clGetEventProfilingInfo` and with wall time around the blocking call. OpenCL pinned is `CL_MEM_ALLOC_HOST_PTR`, and the registered case is `CL_MEM_USE_HOST_PTR` on a `my_malloc` block.
@@ -174,7 +175,8 @@ Every runtime call goes through [cuda/gpu_runtime.h](cuda/gpu_runtime.h). Buildi
 * glibc with pthreads (tested with 2.39)
 * Valgrind for `make valgrind` (tested with 3.22.0)
 * CUDA toolkit (`nvcc`) and an NVIDIA GPU, only for `make cuda`
-* `opencl-headers`, `ocl-icd-opencl-dev` and a vendor OpenCL runtime (NVIDIA: the driver's `libnvidia-opencl`), only for `make opencl`; python3 with matplotlib for `make plot`
+* `opencl-headers`, `ocl-icd-opencl-dev` and a vendor OpenCL runtime (NVIDIA: the driver's `libnvidia-opencl`, listed in `/etc/OpenCL/vendors/`), only for `make opencl`. `clinfo -l` should list the GPU. `make opencl-build` needs only the headers and the ICD loader.
+* python3 with matplotlib, only for `make plot`
 
 ### Compilation
 ```bash
@@ -182,7 +184,7 @@ git clone https://github.com/mkalki/thread-safe-malloc.git
 cd thread-safe-malloc
 make            # builds build/myalloc.o
 ```
-Flags: `-std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -pthread`. Tests use `-g -O0`, and the benchmark and CUDA builds use `-O2`. On Windows, run these commands inside WSL.
+Flags: `-std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -pthread`. Tests use `-g -O0`, and the benchmark, CUDA and OpenCL builds use `-O2`. On Windows, run these commands inside WSL. `make cuda` and `make opencl` need a Linux machine with an NVIDIA GPU (the measured runs used Google Colab). NVIDIA's WSL driver ships no OpenCL runtime, so `make opencl` cannot run under WSL.
 
 ---
 
@@ -207,8 +209,15 @@ make bench                                  # my_malloc vs glibc at 1, 2, 4, 8 t
 make bench-lockstat                         # instrumented build: lock calls, contention, wait time
 make cuda                                   # needs nvcc and an NVIDIA GPU
 make cuda NVCC_EXTRA=-DBREAK_NO_WARMUP      # break-it build, prints a BROKEN BUILD banner
-make opencl                                 # OpenCL version; writes build/opencl.csv
-make plot CUDA_SRC=build/cuda.txt OPENCL_CSV=build/opencl.csv   # saved pinned output vs OpenCL CSV
+make opencl-build                           # OpenCL build only (what CI runs)
+make opencl                                 # build and run; table on stdout, CSV in build/opencl.csv
+./build/bandwidth out.csv                   # run again, CSV to another file
+make plot                                   # plot the committed Colab T4 results into docs/opencl_vs_cuda.png
+
+# Compare a new session: save the CUDA output, then plot it against the OpenCL CSV
+mkdir -p build && make cuda | tee build/cuda.txt
+make opencl
+make plot CUDA_SRC=build/cuda.txt OPENCL_CSV=build/opencl.csv PLOT_OUT=build/plot.png
 ```
 In gdb: `call my_heap_dump(stderr)`.
 
@@ -259,9 +268,10 @@ Every test calls `my_heap_check()` after every allocator operation. `test_free`,
 ├── cuda/gpu_runtime.h      # CUDA or HIP (-DUSE_HIP) mapping and the GPU_OK error macro
 ├── cuda/results.md         # Measured CUDA runs, stretch and break-it results
 ├── opencl/bandwidth.c      # OpenCL 1.2 version of the transfer benchmark
-├── opencl/plot.py          # CUDA vs OpenCL plot (reads cuda/results.md and an OpenCL CSV)
-├── opencl/results/         # Measured OpenCL CSVs and program output
-├── docs/opencl_vs_cuda.md  # OpenCL vs CUDA table, environment, differences (+ .png plot)
+├── opencl/plot.py          # CUDA vs OpenCL plot: saved pinned output (or cuda/results.md) + OpenCL CSV
+├── opencl/results/         # Raw output: colab_t4_* (same-GPU run), win_gtx1650_run* (earlier laptop runs)
+├── docs/opencl_vs_cuda.md  # OpenCL vs CUDA table, environment, why the APIs differ
+├── docs/opencl_vs_cuda.png # Plot of the Colab T4 run; opencl_vs_cuda_gtx1650.png is the laptop run
 ├── .github/workflows/ci.yml# CI: test, asan, tsan, valgrind; optional OpenCL build
 ├── ARCHITECTURE.md  EDGE_CASES.md  DESIGN.md
 └── Makefile                # all, test, asan, tsan, valgrind, bench, bench-strace, bench-lockstat, cuda, opencl, opencl-build, plot, clean
